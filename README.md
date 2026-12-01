@@ -133,11 +133,50 @@ Available CLI commands:
 
 ---
 
+## 🤖 LLM Provider Configuration (NVIDIA NIM / Gemini / Ollama)
+
+The agent supports three LLM backends in priority order:
+
+| Priority | Provider | How to configure |
+|---|---|---|
+| 1 | **NVIDIA NIM** (Recommended) | Add `NVIDIA_API_KEY=nvapi-...` env var or enter in Settings UI |
+| 2 | **Google Gemini** | Add `GEMINI_API_KEY=AIza...` env var or enter in Settings UI |
+| 3 | **Local Ollama** | Run `ollama serve` locally (zero config needed) |
+
+Get a free NVIDIA NIM API key at [build.nvidia.com](https://build.nvidia.com). Default model: `meta/llama-3.3-70b-instruct`.
+
+The active provider and model are shown in the **Status badge** in the Web UI header.
+
+---
+
+## 🚢 Cloud Deployment
+
+### Railway (Recommended — zero config)
+1. Push this repo to GitHub
+2. Go to [railway.app](https://railway.app) → New Project → Deploy from GitHub repo
+3. Railway auto-detects Python and uses `railway.json` to start the server
+4. Add `NVIDIA_API_KEY` or `GEMINI_API_KEY` in Railway's Environment Variables dashboard
+5. Your app is live at the Railway-generated URL
+
+### Render (Free tier)
+1. Go to [render.com](https://render.com) → New Web Service → Connect GitHub repo
+2. `render.yaml` is auto-detected — no manual config needed
+3. Add `NVIDIA_API_KEY` or `GEMINI_API_KEY` in Render's Environment section
+4. Deploy and open your Render URL
+
+> **Note:** Local Ollama is not available on cloud deployments. Set at least one cloud API key (`NVIDIA_API_KEY` or `GEMINI_API_KEY`) as an environment variable in your cloud dashboard before deploying.
+
+---
+
 ## 🧪 Automated Pipeline Verification Test
 
 To verify the end-to-end multi-agent pipeline in automated headless mode:
 ```bash
 python tests/test_pipeline.py
+# Run all test suites:
+python3 tests/test_pipeline.py && python3 tests/test_chatbot_commands.py && \
+  python3 tests/test_company_discovery.py && python3 tests/test_extraction_verification.py && \
+  python3 tests/test_transparency_scenarios.py
 ```
 This tests:
 1. Lead Onboarding & DuckDuckGo RAG search

@@ -269,10 +269,16 @@ class OutreachOrchestrator:
         decision = self.decision_engine.evaluate_next_step(lead_id, latest_classification=classification)
 
         next_touch_draft = None
-        # 3. If decision is CONTINUE_SEQUENCE, draft next touch (requires approval)
+        # 3. If decision is CONTINUE_SEQUENCE, draft next touch only if not already pending
         if decision["decision"] == "CONTINUE_SEQUENCE":
-            next_touch_num = lead.get("current_touch", 1) + 1
-            next_touch_draft = self.drafter.draft_touch(lead_id, touch_number=next_touch_num)
+            existing_touches = self.db.get_touches_for_lead(lead_id)
+            pending = next((t for t in existing_touches if t.get("status") == "AWAITING_APPROVAL"), None)
+            if pending:
+                next_touch_draft = pending
+            else:
+                next_touch_num = max(1, current_touch + 1 if lead.get("current_touch", 0) > 0 else 1)
+                if not any(t.get("touch_number") == next_touch_num for t in existing_touches):
+                    next_touch_draft = self.drafter.draft_touch(lead_id, touch_number=next_touch_num)
 
         return {
             "classification": classification,
@@ -286,7 +292,30 @@ class OutreachOrchestrator:
         if not lead:
             raise ValueError(f"Lead {lead_id} not found.")
 
-        current_touch = lead.get("current_touch", 1)
+        status = lead.get("status", "NEW")
+        if status in ["ESCALATED", "STOPPED", "COMPLETED"]:
+            return {
+                "decision": {
+                    "decision": "SEQUENCE_CLOSED",
+                    "status": status,
+                    "reasoning": f"Sequence is already {status}; no further automated touches will be generated."
+                },
+                "next_touch_draft": None
+            }
+
+        existing_touches = self.db.get_touches_for_lead(lead_id)
+        pending = next((t for t in existing_touches if t.get("status") == "AWAITING_APPROVAL"), None)
+        if pending:
+            return {
+                "decision": {
+                    "decision": "TOUCH_PENDING_APPROVAL",
+                    "status": status,
+                    "reasoning": f"Touch #{pending['touch_number']} is still awaiting approval. Approve or send it before advancing to the next touch."
+                },
+                "next_touch_draft": pending
+            }
+
+        current_touch = lead.get("current_touch", 0)
 
         no_reply_classification = {
             "classification": "NO_REPLY",
@@ -301,7 +330,8 @@ class OutreachOrchestrator:
         next_touch_draft = None
         if decision["decision"] == "CONTINUE_SEQUENCE":
             next_touch_num = current_touch + 1
-            next_touch_draft = self.drafter.draft_touch(lead_id, touch_number=next_touch_num)
+            if not any(t.get("touch_number") == next_touch_num for t in existing_touches):
+                next_touch_draft = self.drafter.draft_touch(lead_id, touch_number=next_touch_num)
 
         return {
             "decision": decision,

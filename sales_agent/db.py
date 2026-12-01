@@ -163,7 +163,7 @@ DEFAULT_PRODUCT_FEATURES = [
         "headline": "Native Gmail & Mailto Workflow Without API Keys",
         "description": "Instant handoff to Gmail Compose or local mail client with pre-filled verified prospect addresses, tailored subject lines, and formatted copy.",
         "target_trigger": "High-velocity sales teams, founders, and SDRs tired of SMTP setup hurdles and deliverability penalties.",
-        "pitch_angle": "Empower your team to review and dispatch outreach in 1-click directly from their authentic inbox, ensuring 40%+ open rates."
+        "pitch_angle": "Empower your team to review and dispatch outreach in 1-click directly from their authentic inbox with high deliverability."
     },
     {
         "id": "feat_crm_state_machine",
@@ -179,7 +179,7 @@ DEFAULT_PRODUCT_FEATURES = [
         "headline": "Omnichannel Email & LinkedIn Cadence Scheduling",
         "description": "Orchestrates multi-day follow-up touches (Observation, Light Engagement, Case Study Proof, Polite Breakup) with adaptive delay controls.",
         "target_trigger": "B2B SaaS companies with multi-stakeholder deals requiring persistent, respectful multi-week follow-up.",
-        "pitch_angle": "Keep prospects engaged across 4 progressive touches without manual tracking, lifting reply rates by 3.4x."
+        "pitch_angle": "Keep prospects engaged across 4 progressive touches without manual tracking."
     }
 ]
 

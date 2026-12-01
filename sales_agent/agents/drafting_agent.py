@@ -40,12 +40,12 @@ class DraftingAgent:
         raw_facts = dossier.get("facts", [])
         formatted_facts = []
         for f in raw_facts:
-            if isinstance(f, dict):
-                formatted_facts.append(f"{f.get('fact', '')} (Source: {f.get('source_title', '')})")
-            elif isinstance(f, str):
-                formatted_facts.append(f)
+            f_text = f.get('fact', '') if isinstance(f, dict) else str(f)
+            if f_text and "NOT FOUND" not in f_text.upper():
+                s_title = f.get('source_title', '') if isinstance(f, dict) else ''
+                formatted_facts.append(f"{f_text} (Source: {s_title})" if s_title else f_text)
 
-        has_real_facts = bool(formatted_facts and formatted_facts[0] != "NOT FOUND")
+        has_real_facts = len(formatted_facts) > 0
 
         system_prompt = (
             "You are a professional, transparent B2B sales copywriter. "
@@ -97,15 +97,21 @@ Provide your response as a valid JSON object with these exact keys:
         tailored_hook = feature_fit.get("tailored_pitch_hook") or ""
 
         # Grounded fallback draft without invented statistics
-        if tailored_hook:
+        first_fact = ""
+        for rf in raw_facts:
+            txt = rf.get("fact", "") if isinstance(rf, dict) else str(rf)
+            if txt and "NOT FOUND" not in txt.upper():
+                first_fact = txt
+                break
+
+        if tailored_hook and "NOT FOUND" not in tailored_hook.upper():
             opening = tailored_hook
             evidence_used = f"Referenced tailored feature-fit hook: '{tailored_hook[:100]}...'"
-        elif has_real_facts:
-            first_fact = raw_facts[0].get("fact", "") if isinstance(raw_facts[0], dict) else raw_facts[0]
+        elif first_fact:
             evidence_used = f"Referenced verified public news: '{first_fact[:100]}...'"
             opening = f"Noticed {lead['company']}'s recent announcement regarding {first_fact[:90]}."
         else:
-            evidence_used = "Role-based inquiry (public news NOT FOUND)"
+            evidence_used = "Role-based inquiry (public news not verified)"
             opening = f"Reaching out to you as {lead.get('role', 'leader')} at {lead['company']}."
 
         pitch_intro = f"At {company_name}, we built {product_name} with {feature_name} to {what_it_does.rstrip('.')}." if feature_name else f"At {company_name}, we built {product_name} to {what_it_does.rstrip('.')}."
@@ -130,7 +136,11 @@ Provide your response as a valid JSON object with these exact keys:
             if "3x" in content or "300%" in content or "higher response rates" in content:
                 content = content.replace("3x higher response rates", "higher relevance")
                 content = content.replace("3x", "significant")
-                draft_res["content"] = content
+            if sender_name and sender_name not in content:
+                content = f"{content.rstrip()}\n\nBest regards,\n{sender_name}\n{company_name}"
+            elif company_name and company_name not in content:
+                content = f"{content.rstrip()}\n{company_name}"
+            draft_res["content"] = content
         except Exception:
             draft_res = fallback_draft
 

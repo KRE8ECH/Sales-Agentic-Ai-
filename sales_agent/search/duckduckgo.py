@@ -50,6 +50,8 @@ class _DDGHtmlParser(HTMLParser):
         elif self.in_snippet and "snippet" in self.curr:
             self.curr["snippet"] += data
 
+_QUERY_CACHE: Dict[str, Tuple[List[Dict[str, str]], Optional[str]]] = {}
+
 class DuckDuckGoSearchTool:
     """Wrapper around DuckDuckGo search for gathering public web context with zero Rust dependencies."""
 
@@ -58,6 +60,10 @@ class DuckDuckGoSearchTool:
 
     def _search_urllib(self, query: str, limit: int) -> Tuple[List[Dict[str, str]], Optional[str]]:
         """Pure-Python direct DuckDuckGo HTML scraper with no Rust system-configuration dependencies."""
+        q_key = f"{query}::{limit}"
+        if q_key in _QUERY_CACHE:
+            return _QUERY_CACHE[q_key]
+
         headers = {
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -70,7 +76,7 @@ class DuckDuckGoSearchTool:
         for url in endpoints:
             try:
                 req = urllib.request.Request(url, headers=headers)
-                with urllib.request.urlopen(req, timeout=7) as resp:
+                with urllib.request.urlopen(req, timeout=2.5) as resp:
                     html = resp.read().decode("utf-8", errors="ignore")
                     parser = _DDGHtmlParser()
                     parser.feed(html)
@@ -83,6 +89,7 @@ class DuckDuckGoSearchTool:
                                 "snippet": r.get("snippet", "").strip()
                             })
                         if clean_results:
+                            _QUERY_CACHE[q_key] = (clean_results, None)
                             return clean_results, None
             except Exception as e:
                 logger.debug(f"Urllib DDG query error ({url}): {e}")
@@ -99,7 +106,7 @@ try:
     except ImportError:
         from duckduckgo_search import DDGS
 
-    with DDGS(timeout=8) as ddgs:
+    with DDGS(timeout=4) as ddgs:
         raw = list(ddgs.text({repr(query)}, backend={repr(backend_opt)}, max_results={limit}))
         items = []
         for item in raw:
@@ -118,10 +125,12 @@ except Exception as e:
                 [sys.executable, "-c", worker_code],
                 capture_output=True,
                 text=True,
-                timeout=12
+                timeout=5.0
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                return json.loads(proc.stdout.strip()), None
+                items = json.loads(proc.stdout.strip())
+                _QUERY_CACHE[f"{query}::{limit}"] = (items, None)
+                return items, None
             err = proc.stderr.strip() or f"DDGS subprocess exited with code {proc.returncode}"
             return [], err
         except Exception as e:

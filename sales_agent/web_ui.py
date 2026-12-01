@@ -1,6 +1,8 @@
 import http.server
 import socketserver
 import json
+import html
+import os
 import urllib.parse
 from datetime import datetime
 from typing import Dict, Any
@@ -12,7 +14,11 @@ from sales_agent.agents.orchestrator import OutreachOrchestrator
 from sales_agent.commands import parse_user_command
 
 db = Database()
-ollama = OllamaClient()
+_boot_settings = db.get_product_settings()
+ollama = OllamaClient(
+    nvidia_api_key=_boot_settings.get("nvidia_api_key") or None,
+    gemini_api_key=_boot_settings.get("gemini_api_key") or None
+)
 orchestrator = OutreachOrchestrator(db=db, ollama=ollama)
 
 HTML_PAGE = """<!DOCTYPE html>
@@ -63,11 +69,15 @@ HTML_PAGE = """<!DOCTYPE html>
       --brand-ochre: #e8b94a;
       --brand-mint: #a4d4c5;
       --brand-coral: #ff6b5a;
+      --brand-yellow: #d4ed31;
 
       /* Semantics */
       --color-success: #22c55e;
       --color-warning: #f59e0b;
       --color-error: #ef4444;
+      --semantic-positive: #16a34a;
+      --semantic-warning: #d97706;
+      --semantic-negative: #dc2626;
 
       /* Semantic Mappings */
       --surface-page: var(--color-canvas);
@@ -292,14 +302,20 @@ HTML_PAGE = """<!DOCTYPE html>
 
     /* Top Bar (Clay top-nav: 64px, surface-soft, ink text) */
     .top-header {
-      height: 64px;
+      min-height: 64px;
       border-bottom: 1px solid var(--border-hairline);
       background: var(--surface-soft);
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 28px;
+      gap: 14px;
+      padding: 8px 28px;
       flex-shrink: 0;
+    }
+
+    .header-info {
+      min-width: 0;
+      flex: 1 1 auto;
     }
 
     .header-info h1 {
@@ -308,18 +324,25 @@ HTML_PAGE = """<!DOCTYPE html>
       font-weight: 500;
       color: var(--text-primary);
       letter-spacing: -0.4px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .header-breadcrumb {
       font-size: 12px;
       color: var(--text-muted);
       margin-top: 1px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
     .header-actions {
       display: flex;
       align-items: center;
       gap: 10px;
+      flex-shrink: 0;
     }
 
     /* ==========================================================================
@@ -498,13 +521,17 @@ HTML_PAGE = """<!DOCTYPE html>
       position: absolute;
       right: 0;
       top: 100%;
-      margin-top: 6px;
-      background: #ffffff;
+      padding-top: 6px;
+      background: transparent;
       min-width: 250px;
+      z-index: 100;
+    }
+
+    .dropdown-menu-inner {
+      background: #ffffff;
       box-shadow: 0 12px 32px rgba(10, 10, 10, 0.1);
       border: 1px solid var(--border-hairline);
       border-radius: var(--radius-lg);
-      z-index: 100;
       overflow: hidden;
     }
 
@@ -524,7 +551,8 @@ HTML_PAGE = """<!DOCTYPE html>
       background: var(--color-surface-soft);
     }
 
-    .dropdown:hover .dropdown-content { display: block; }
+    .dropdown:hover .dropdown-content,
+    .dropdown.open .dropdown-content { display: block; }
 
     /* Content Viewport (Cream-tinted canvas #fffaf0) */
     .content-viewport {
@@ -549,7 +577,7 @@ HTML_PAGE = """<!DOCTYPE html>
       padding-bottom: 64px;
     }
 
-    /* Clay Hero Card (Upper 3D Landscape + Lower Emerald Deck) */
+    /* Clay Hero Card (Emerald Deck) */
     .clay-hero-card {
       border-radius: var(--radius-xl);
       overflow: hidden;
@@ -560,219 +588,7 @@ HTML_PAGE = """<!DOCTYPE html>
       flex-direction: column;
     }
 
-    /* Top Half: Sales & Email Command Center Dashboard Graphic (Replaces Landscape Art) */
-    .sales-dashboard-art {
-      width: 100%;
-      min-height: 420px;
-      position: relative;
-      overflow: hidden;
-      background: linear-gradient(135deg, #071524 0%, #0c2338 50%, #081a2b 100%);
-      padding: 28px 36px;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      box-sizing: border-box;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    }
-
-    .sales-dashboard-art::before {
-      content: '';
-      position: absolute;
-      inset: 0;
-      background-image: 
-        radial-gradient(circle at 20% 30%, rgba(56, 189, 248, 0.12) 0%, transparent 45%),
-        radial-gradient(circle at 80% 70%, rgba(124, 58, 237, 0.14) 0%, transparent 50%),
-        linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px);
-      background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
-      pointer-events: none;
-    }
-
-    .dash-topbar {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      position: relative;
-      z-index: 2;
-      margin-bottom: 20px;
-      flex-wrap: wrap;
-      gap: 12px;
-    }
-
-    .dash-brand-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      background: rgba(255, 255, 255, 0.08);
-      backdrop-filter: blur(12px);
-      border: 1px solid rgba(255, 255, 255, 0.16);
-      padding: 6px 14px;
-      border-radius: var(--radius-pill);
-      color: #ffffff;
-      font-size: 12px;
-      font-weight: 600;
-      letter-spacing: 0.3px;
-    }
-
-    .dash-telemetry-tags {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-
-    .dash-pill-tag {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      background: rgba(15, 23, 42, 0.6);
-      backdrop-filter: blur(8px);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      padding: 4px 12px;
-      border-radius: var(--radius-pill);
-      color: rgba(255, 255, 255, 0.88);
-      font-family: var(--font-mono);
-      font-size: 11px;
-    }
-
-    .sales-dashboard-grid {
-      display: grid;
-      grid-template-columns: 1.05fr 1.25fr 1.1fr;
-      gap: 20px;
-      position: relative;
-      z-index: 2;
-      align-items: stretch;
-    }
-
-    .sales-dash-card {
-      background: rgba(15, 29, 45, 0.72);
-      backdrop-filter: blur(16px);
-      border: 1px solid rgba(255, 255, 255, 0.14);
-      border-radius: var(--radius-lg);
-      padding: 18px 20px;
-      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      color: #ffffff;
-    }
-
-    .dash-card-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      margin-bottom: 14px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-      padding-bottom: 10px;
-    }
-
-    .dash-card-title {
-      font-size: 12.5px;
-      font-weight: 700;
-      letter-spacing: 0.4px;
-      color: rgba(255, 255, 255, 0.95);
-      text-transform: uppercase;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .dash-card-badge {
-      font-family: var(--font-mono);
-      font-size: 10.5px;
-      font-weight: 700;
-      padding: 2px 8px;
-      border-radius: var(--radius-pill);
-    }
-
-    .funnel-stage-row {
-      display: flex;
-      flex-direction: column;
-      gap: 4px;
-      margin-bottom: 10px;
-    }
-
-    .funnel-stage-meta {
-      display: flex;
-      justify-content: space-between;
-      font-size: 11.5px;
-      color: rgba(255, 255, 255, 0.85);
-    }
-
-    .funnel-stage-bar {
-      height: 6px;
-      background: rgba(255, 255, 255, 0.08);
-      border-radius: 4px;
-      overflow: hidden;
-    }
-
-    .funnel-stage-fill {
-      height: 100%;
-      border-radius: 4px;
-    }
-
-    .dash-chart-val {
-      font-family: var(--font-display);
-      font-size: 26px;
-      font-weight: 500;
-      color: #ffffff;
-      letter-spacing: -0.5px;
-      margin: 2px 0 8px 0;
-    }
-
-    .dash-chart-sub {
-      font-size: 12px;
-      color: #38bdf8;
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      margin-bottom: 10px;
-    }
-
-    .dash-metric-pills {
-      display: grid;
-      grid-template-columns: 1fr 1fr 1fr;
-      gap: 8px;
-      margin-top: 10px;
-    }
-
-    .dash-metric-cell {
-      background: rgba(255, 255, 255, 0.05);
-      border: 1px solid rgba(255, 255, 255, 0.08);
-      border-radius: var(--radius-sm);
-      padding: 7px 8px;
-      text-align: center;
-    }
-
-    .dash-metric-label {
-      font-size: 9.5px;
-      color: rgba(255, 255, 255, 0.6);
-      text-transform: uppercase;
-    }
-
-    .dash-metric-num {
-      font-family: var(--font-mono);
-      font-size: 12.5px;
-      font-weight: 700;
-      color: #ffffff;
-      margin-top: 2px;
-    }
-
-    .dash-lead-avatar {
-      width: 36px;
-      height: 36px;
-      border-radius: 50%;
-      background: linear-gradient(135deg, #f97316, #ef4444);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-weight: 700;
-      font-size: 13px;
-      color: #ffffff;
-      border: 2px solid rgba(255, 255, 255, 0.2);
-    }
-
-    /* Bottom Half: Emerald Green Hill Deck */
+    /* Emerald Green Hero Deck */
     .clay-hero-deck {
       background: linear-gradient(180deg, #0e4e36 0%, #073422 100%);
       padding: 48px 56px 52px 56px;
@@ -929,6 +745,17 @@ HTML_PAGE = """<!DOCTYPE html>
       align-items: center;
       gap: 4px;
       margin: 0 auto;
+    }
+
+    @media (max-width: 1580px) {
+      .top-nav-links { display: none; }
+    }
+
+    @media (max-width: 1024px) {
+      .clay-hero-deck { grid-template-columns: 1fr; padding: 36px 28px; gap: 24px; }
+      .clay-hero-headline { font-size: 38px; }
+      .clay-feature-grid { grid-template-columns: 1fr; }
+      .clay-carousel-slide { grid-template-columns: 1fr; padding: 28px 24px; gap: 24px; }
     }
 
     .top-nav-link {
@@ -1396,6 +1223,42 @@ HTML_PAGE = """<!DOCTYPE html>
       border-color: var(--color-primary);
     }
 
+    .matcher-card-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 10px;
+    }
+
+    .matcher-fit-badge {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: var(--radius-pill);
+      background: #ecfdf5;
+      color: #065f46;
+      border: 1px solid #a7f3d0;
+    }
+
+    .matcher-feature-tag {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-left: 3px solid var(--brand-teal);
+      border-radius: var(--radius-md);
+      padding: 10px 12px;
+    }
+
+    .matcher-footer-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border-hairline);
+      flex-wrap: wrap;
+    }
+
     /* Features List in Settings */
     .feature-manager-item {
       background: #ffffff;
@@ -1408,6 +1271,123 @@ HTML_PAGE = """<!DOCTYPE html>
       gap: 10px;
       position: relative;
     }
+
+    .feature-manager-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .feature-index-badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: var(--color-surface-card);
+      color: var(--color-ink);
+      border: 1px solid var(--border-hairline);
+    }
+
+    .btn-remove-feature {
+      background: var(--color-canvas);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-muted);
+      width: 26px;
+      height: 26px;
+      border-radius: var(--radius-sm);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      cursor: pointer;
+    }
+
+    .btn-remove-feature:hover {
+      background: #fee2e2;
+      color: #991b1b;
+      border-color: #fca5a5;
+    }
+
+    .feature-manager-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 12px;
+    }
+
+    @media (max-width: 720px) {
+      .feature-manager-grid { grid-template-columns: 1fr; }
+    }
+
+    .clay-field-label {
+      display: block;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .clay-input, .clay-textarea {
+      width: 100%;
+      background: var(--color-canvas);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-primary);
+      padding: 8px 12px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+      transition: border-color 140ms var(--ease), background 140ms var(--ease);
+    }
+
+    .clay-input:focus, .clay-textarea:focus {
+      background: #ffffff;
+      border-color: var(--color-primary);
+      box-shadow: 0 0 0 1px var(--color-primary);
+    }
+
+    /* Analytics KPI Grid & Badges */
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 16px;
+    }
+
+    .kpi-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .kpi-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: rgba(255, 255, 255, 0.72);
+      color: var(--color-ink);
+      border: 1px solid rgba(10, 10, 10, 0.1);
+    }
+
+    .kpi-sub {
+      font-size: 12px;
+      margin-top: 6px;
+      opacity: 0.9;
+    }
+
+    .badge-green { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
+    .badge-lavender { background: #f3e8ff; color: #5b21b6; border-color: #ddd6fe; }
+    .badge-amber { background: #fef3c7; color: #92400e; border-color: #fde68a; }
+    .badge-mint { background: var(--brand-mint); color: #064e3b; padding: 3px 9px; border-radius: var(--radius-pill); border: 1px solid rgba(10,10,10,0.08); }
+    .badge-OPENED { background: #ecfdf5; color: #065f46; border-color: #a7f3d0; }
+    .badge-POSITIVE_REPLY { background: #dcfce7; color: #166534; border-color: #86efac; }
+    .badge-QUEUED { background: var(--color-surface-card); color: var(--text-secondary); }
 
     /* 1. CHAT TAB */
     .chat-layout {
@@ -2429,8 +2409,8 @@ HTML_PAGE = """<!DOCTYPE html>
   <div class="main-content">
     <div class="top-header">
       <div class="header-info">
-        <h1 id="view-title">SalesAgentic AI Command Center</h1>
-        <div class="header-breadcrumb" id="header-breadcrumb">Autonomous GTM infrastructure: DuckDuckGo RAG, finite state pipeline, 1-click dispatch</div>
+        <h1 id="view-title">Overview</h1>
+        <div class="header-breadcrumb" id="header-breadcrumb">Autonomous GTM &amp; Outbound Engine: DuckDuckGo RAG, Feature-Fit Matching, 1-Click Dispatch</div>
       </div>
 
       <div class="top-nav-links">
@@ -2455,24 +2435,26 @@ HTML_PAGE = """<!DOCTYPE html>
         </button>
 
         <!-- Demo Profiles -->
-        <div class="dropdown">
-          <button class="btn-secondary">
+        <div class="dropdown" id="demo-dropdown">
+          <button class="btn-secondary" onclick="toggleDemoDropdown(event)">
             <span>Demo lead</span>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
           </button>
           <div class="dropdown-content">
-            <a onclick="loadDemoLead('founder')">
-              <strong>Startup Founder</strong><br>
-              <small style="color:var(--text-muted)">Alex Rivera at KiteFlow AI</small>
-            </a>
-            <a onclick="loadDemoLead('hr')">
-              <strong>Head of HR</strong><br>
-              <small style="color:var(--text-muted)">Maya Patel at Lumina Health</small>
-            </a>
-            <a onclick="loadDemoLead('cto')">
-              <strong>Chief Technology Officer</strong><br>
-              <small style="color:var(--text-muted)">Marcus Sterling at Apex Payments</small>
-            </a>
+            <div class="dropdown-menu-inner">
+              <a onclick="closeDemoDropdown(); loadDemoLead('founder')">
+                <strong>Startup Founder</strong><br>
+                <small style="color:var(--text-muted)">Alex Rivera at KiteFlow AI</small>
+              </a>
+              <a onclick="closeDemoDropdown(); loadDemoLead('hr')">
+                <strong>Head of HR</strong><br>
+                <small style="color:var(--text-muted)">Maya Patel at Lumina Health</small>
+              </a>
+              <a onclick="closeDemoDropdown(); loadDemoLead('cto')">
+                <strong>Chief Technology Officer</strong><br>
+                <small style="color:var(--text-muted)">Marcus Sterling at Apex Payments</small>
+              </a>
+            </div>
           </div>
         </div>
 
@@ -2488,192 +2470,9 @@ HTML_PAGE = """<!DOCTYPE html>
       <div id="tab-home" class="tab-section active">
         <div class="clay-home-layout">
           
-          <!-- Clay Hero Card (Upper 3D Landscape Art + Lower Emerald Deck) -->
+          <!-- Clay Hero Card (Emerald Deck) -->
           <div class="clay-hero-card">
-            
-            <!-- Upper Sales & Email Command Center Dashboard Graphic -->
-            <div class="sales-dashboard-art">
-              <!-- Top Live Status Row -->
-              <div class="dash-topbar">
-                <div class="dash-brand-pill">
-                  <span style="width:8px; height:8px; border-radius:50%; background:#10b981; box-shadow:0 0 10px #10b981;"></span>
-                  <span>SalesAgentic AI Command Center</span>
-                  <span style="color:rgba(255,255,255,0.4);">|</span>
-                  <span style="font-family:var(--font-mono); font-size:11px; color:#38bdf8;">v2.6 LIVE</span>
-                </div>
-                <div class="dash-telemetry-tags">
-                  <span class="dash-pill-tag">
-                    <span style="color:#22c55e;">●</span> 100% Grounded DuckDuckGo RAG
-                  </span>
-                  <span class="dash-pill-tag">
-                    <span style="color:#eab308;">⚡</span> 1-Click Direct Gmail
-                  </span>
-                  <span class="dash-pill-tag">
-                    <span style="color:#a855f7;">🎯</span> +3.4x Executive Reply Lift
-                  </span>
-                </div>
-              </div>
-
-              <!-- 3 Interactive Dashboard Command Cards -->
-              <div class="sales-dashboard-grid">
-                
-                <!-- Card 1: Pipeline Velocity Funnel -->
-                <div class="sales-dash-card">
-                  <div>
-                    <div class="dash-card-header">
-                      <div class="dash-card-title">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#38bdf8" stroke-width="2.2"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-                        <span>Conversion Funnel</span>
-                      </div>
-                      <span class="dash-card-badge" style="background:rgba(56,189,248,0.15); color:#38bdf8;">REAL-TIME</span>
-                    </div>
-
-                    <div class="funnel-stage-row">
-                      <div class="funnel-stage-meta">
-                        <span>1. Verified Target Companies</span>
-                        <span style="font-family:var(--font-mono); font-weight:700;">1,280 (100%)</span>
-                      </div>
-                      <div class="funnel-stage-bar">
-                        <div class="funnel-stage-fill" style="width:100%; background:linear-gradient(90deg, #0284c7, #38bdf8);"></div>
-                      </div>
-                    </div>
-
-                    <div class="funnel-stage-row">
-                      <div class="funnel-stage-meta">
-                        <span>2. Feature-Fit Matched</span>
-                        <span style="font-family:var(--font-mono); font-weight:700; color:#38bdf8;">94.2%</span>
-                      </div>
-                      <div class="funnel-stage-bar">
-                        <div class="funnel-stage-fill" style="width:94.2%; background:linear-gradient(90deg, #7c3aed, #a855f7);"></div>
-                      </div>
-                    </div>
-
-                    <div class="funnel-stage-row">
-                      <div class="funnel-stage-meta">
-                        <span>3. Executive Opens</span>
-                        <span style="font-family:var(--font-mono); font-weight:700; color:#fbbf24;">64.8%</span>
-                      </div>
-                      <div class="funnel-stage-bar">
-                        <div class="funnel-stage-fill" style="width:64.8%; background:linear-gradient(90deg, #d97706, #fbbf24);"></div>
-                      </div>
-                    </div>
-
-                    <div class="funnel-stage-row" style="margin-bottom:0;">
-                      <div class="funnel-stage-meta">
-                        <span>4. Executive Replies Booked</span>
-                        <span style="font-family:var(--font-mono); font-weight:700; color:#4ade80;">28.4%</span>
-                      </div>
-                      <div class="funnel-stage-bar">
-                        <div class="funnel-stage-fill" style="width:28.4%; background:linear-gradient(90deg, #16a34a, #4ade80);"></div>
-                      </div>
-                    </div>
-                  </div>
-
-                  <div style="margin-top:14px; font-size:11px; color:rgba(255,255,255,0.6); display:flex; justify-content:space-between; align-items:center;">
-                    <span>Target vs Mass Email:</span>
-                    <strong style="color:#4ade80;">+3.4x Performance</strong>
-                  </div>
-                </div>
-
-                <!-- Card 2: Real-time Outreach Telemetry Chart -->
-                <div class="sales-dash-card">
-                  <div>
-                    <div class="dash-card-header">
-                      <div class="dash-card-title">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#a855f7" stroke-width="2.2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-                        <span>Pipeline Velocity</span>
-                      </div>
-                      <span class="dash-card-badge" style="background:rgba(168,85,247,0.18); color:#c084fc;">$412,850 PIPELINE</span>
-                    </div>
-
-                    <div class="dash-chart-val">$412,850.00</div>
-                    <div class="dash-chart-sub">
-                      <span style="color:#4ade80; font-weight:700;">▲ 24.6%</span> vs last month &bull; 86 meetings booked
-                    </div>
-
-                    <!-- Mini SVG Area Curve Chart -->
-                    <div style="height:65px; width:100%; position:relative; overflow:hidden;">
-                      <svg viewBox="0 0 300 70" fill="none" preserveAspectRatio="none" style="width:100%; height:100%;">
-                        <defs>
-                          <linearGradient id="dashWaveGrad" x1="0" y1="0" x2="0" y2="1">
-                            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.35"/>
-                            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0"/>
-                          </linearGradient>
-                        </defs>
-                        <path d="M0,58 Q40,50 80,42 T160,30 T240,16 T300,8 L300,70 L0,70 Z" fill="url(#dashWaveGrad)"/>
-                        <path d="M0,58 Q40,50 80,42 T160,30 T240,16 T300,8" stroke="#38bdf8" stroke-width="2.5" fill="none"/>
-                        <!-- Highlight points -->
-                        <circle cx="80" cy="42" r="3.5" fill="#38bdf8"/>
-                        <circle cx="160" cy="30" r="3.5" fill="#38bdf8"/>
-                        <circle cx="240" cy="16" r="3.5" fill="#a855f7"/>
-                        <circle cx="300" cy="8" r="4.5" fill="#4ade80" stroke="#ffffff" stroke-width="1.5"/>
-                      </svg>
-                    </div>
-
-                    <div class="dash-metric-pills">
-                      <div class="dash-metric-cell">
-                        <div class="dash-metric-label">Open Rate</div>
-                        <div class="dash-metric-num" style="color:#38bdf8;">64.8%</div>
-                      </div>
-                      <div class="dash-metric-cell">
-                        <div class="dash-metric-label">Reply Rate</div>
-                        <div class="dash-metric-num" style="color:#4ade80;">28.4%</div>
-                      </div>
-                      <div class="dash-metric-cell">
-                        <div class="dash-metric-label">Integrity</div>
-                        <div class="dash-metric-num" style="color:#fbbf24;">100%</div>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Card 3: Live Executive Cadence Dispatch -->
-                <div class="sales-dash-card">
-                  <div>
-                    <div class="dash-card-header">
-                      <div class="dash-card-title">
-                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="2.2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
-                        <span>Active Sequence</span>
-                      </div>
-                      <span class="dash-card-badge" style="background:rgba(34,197,94,0.18); color:#4ade80;">DISPATCHED</span>
-                    </div>
-
-                    <div style="display:flex; align-items:center; gap:10px; margin-bottom:12px;">
-                      <div class="dash-lead-avatar">JH</div>
-                      <div>
-                        <div style="font-size:13.5px; font-weight:700; color:#ffffff;">Jensen Huang</div>
-                        <div style="font-size:11px; color:rgba(255,255,255,0.7);">Founder, President &amp; CEO &bull; NVIDIA</div>
-                      </div>
-                    </div>
-
-                    <div style="background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.08); border-radius:var(--radius-sm); padding:9px 11px; margin-bottom:10px;">
-                      <div style="font-size:9.5px; color:#38bdf8; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; margin-bottom:3px;">
-                        Matched Capability:
-                      </div>
-                      <div style="font-size:11.5px; font-weight:600; color:#ffffff;">
-                        Autonomous RAG Market Recon (94% Fit)
-                      </div>
-                    </div>
-
-                    <div style="font-size:11px; color:rgba(255,255,255,0.7); line-height:1.45; background:rgba(0,0,0,0.25); border-left:2px solid #fbbf24; padding:6px 10px; border-radius:0 4px 4px 0; margin-bottom:12px;">
-                      <span style="color:#fbbf24; font-weight:600;">Touch #1 Grounding:</span> "Noticed NVIDIA Blackwell AI Architecture..."
-                    </div>
-                  </div>
-
-                  <div style="display:flex; gap:8px;">
-                    <button class="btn-clay-white" onclick="switchTab('detail'); loadDemoLead('founder');" style="flex:1; padding:8px 10px; font-size:11.5px; justify-content:center; box-shadow:none;">
-                      <span>✉ Open in Gmail</span>
-                    </button>
-                    <button class="btn-secondary" onclick="switchTab('analytics')" style="padding:8px 10px; font-size:11.5px; background:rgba(255,255,255,0.1); border-color:rgba(255,255,255,0.2); color:#ffffff;">
-                      <span>Analytics</span>
-                    </button>
-                  </div>
-                </div>
-
-              </div>
-            </div>
-
-            <!-- Lower Emerald Green Hill Deck -->
+            <!-- Emerald Green Hero Deck -->
             <div class="clay-hero-deck">
               <div class="clay-hero-left">
                 <h1 class="clay-hero-headline">Autonomous Sales Engineering<br>to Scale Outbound Pipeline</h1>
@@ -2744,15 +2543,15 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div class="clay-carousel-slide carousel-slide-lavender">
                   <div class="carousel-slide-left">
                     <span class="carousel-slide-badge" style="background:#ffffff; color:#7c3aed; border:1px solid #d8b4fe;">
-                      ⭐ REPLY RATE MULTIPLIER (3.4X)
+                      ⭐ DYNAMIC FEATURE MATCHING
                     </span>
                     <h3 class="carousel-slide-title">Match the Right Feature to the Right Company</h3>
                     <p class="carousel-slide-desc">
-                      A single software or tool has multiple different features. OutreachIQ analyzes target enterprise announcements to identify which specific capability solves their immediate bottleneck — multiplying reply likelihood by 3.4x over generic pitches.
+                      OutreachIQ dynamically searches live target companies tailored directly to your saved product description and features — matching the exact capability solving each buyer's immediate operational need.
                     </p>
                     <div class="carousel-benefit-chips">
-                      <span class="carousel-chip">🎯 1 Tool, Multiple Distinct Pitches</span>
-                      <span class="carousel-chip">📈 3.4x Higher Response Rate</span>
+                      <span class="carousel-chip">🎯 Tailored to Your Entry</span>
+                      <span class="carousel-chip">🌐 Live DuckDuckGo Recon</span>
                       <span class="carousel-chip">⚡ 1-Click Sequence Launch</span>
                     </div>
                     <div>
@@ -2904,8 +2703,8 @@ HTML_PAGE = """<!DOCTYPE html>
                         "Hi Sundar, noticed Google's recent Gemini milestone. At OutreachIQ, we built..."
                       </div>
                       <div style="display:flex; gap:8px; margin-top:4px;">
-                        <button class="btn-primary" style="padding:6px 12px; font-size:11px; border-radius:9999px;">✉ Open Mail Client</button>
-                        <button class="btn-secondary" style="padding:6px 12px; font-size:11px; border-radius:9999px;">⚡ Gmail Compose</button>
+                        <a href="mailto:sundar@google.com?subject=Gemini%20GTM%20Partnership" class="btn-primary" style="padding:6px 12px; font-size:11px; border-radius:9999px; height:auto; text-decoration:none;">✉ Open Mail Client</a>
+                        <a href="https://mail.google.com/mail/?view=cm&fs=1&to=sundar@google.com&su=Gemini%20GTM%20Partnership" target="_blank" class="btn-secondary" style="padding:6px 12px; font-size:11px; border-radius:9999px; height:auto; text-decoration:none;">⚡ Gmail Compose</a>
                       </div>
                     </div>
                   </div>
@@ -2951,13 +2750,13 @@ HTML_PAGE = """<!DOCTYPE html>
             <div style="margin-top:16px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
               <div style="display:flex; gap:6px; flex-wrap:wrap;">
                 <button type="button" class="btn-category-filter active" data-cat="all" onclick="triggerMarketMatch('all')">All Major Buyers (20)</button>
-                <button type="button" class="btn-category-filter" data-cat="Enterprise Cloud" onclick="triggerMarketMatch('Enterprise Cloud')">Cloud & SaaS (11)</button>
-                <button type="button" class="btn-category-filter" data-cat="AI & Data" onclick="triggerMarketMatch('AI & Data')">AI & Data Infrastructure (7)</button>
-                <button type="button" class="btn-category-filter" data-cat="Fintech" onclick="triggerMarketMatch('Fintech')">Fintech & Dev Tools</button>
+                <button type="button" class="btn-category-filter" data-cat="Enterprise Cloud" onclick="triggerMarketMatch('Enterprise Cloud')">Cloud &amp; SaaS (11)</button>
+                <button type="button" class="btn-category-filter" data-cat="AI & Data" onclick="triggerMarketMatch('AI & Data')">AI &amp; Data Infrastructure (7)</button>
+                <button type="button" class="btn-category-filter" data-cat="Fintech" onclick="triggerMarketMatch('Fintech')">Fintech &amp; Dev Tools (1)</button>
               </div>
 
               <div style="display:flex; gap:8px; align-items:center;">
-                <input type="text" id="market-matcher-custom-input" class="clay-input" placeholder="Scan custom target (e.g. Figma, Palantir)..." style="width:260px; height:34px; font-size:12px;">
+                <input type="text" id="market-matcher-custom-input" class="clay-input" placeholder="Scan custom target (e.g. Figma, Palantir)..." style="width:260px; height:34px; font-size:12px;" onkeypress="if(event.key==='Enter') scanCustomCompanyDemand()">
                 <button type="button" class="btn-clay-pill-accent" onclick="scanCustomCompanyDemand()" style="height:34px; padding:0 14px; font-size:12px;">
                   <span>Scan Company ↗</span>
                 </button>
@@ -3049,16 +2848,16 @@ HTML_PAGE = """<!DOCTYPE html>
               <div class="clay-card-preview">
                 <div style="display:grid; grid-template-columns:repeat(3, 1fr); gap:12px; text-align:center;">
                   <div style="background:rgba(255,255,255,0.06); padding:10px; border-radius:8px;">
-                    <div style="font-family:var(--font-display); font-size:24px; font-weight:700;" id="kpi-home-total">12</div>
+                    <div style="font-family:var(--font-display); font-size:24px; font-weight:700;" id="kpi-home-total">0</div>
                     <div style="font-size:11px; opacity:0.8;">Total Leads</div>
                   </div>
                   <div style="background:rgba(255,255,255,0.06); padding:10px; border-radius:8px;">
-                    <div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:#38bdf8;" id="kpi-home-sequence">4</div>
+                    <div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:#38bdf8;" id="kpi-home-sequence">0</div>
                     <div style="font-size:11px; opacity:0.8;">In Sequence</div>
                   </div>
                   <div style="background:rgba(255,255,255,0.06); padding:10px; border-radius:8px;">
-                    <div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:#22c55e;" id="kpi-home-won">2</div>
-                    <div style="font-size:11px; opacity:0.8;">Converted / Won</div>
+                    <div style="font-family:var(--font-display); font-size:24px; font-weight:700; color:#22c55e;" id="kpi-home-won">0</div>
+                    <div style="font-size:11px; opacity:0.8;">Escalated / Won</div>
                   </div>
                 </div>
               </div>
@@ -3189,9 +2988,9 @@ HTML_PAGE = """<!DOCTYPE html>
                 <span class="preset-pill" onclick="setDiscoveryInput('Microsoft')">Microsoft</span>
                 <span class="preset-pill" onclick="setDiscoveryInput('Infosys')">Infosys</span>
               </div>
-              <label class="toggle-control">
+              <label class="toggle-control" title="When checked, searches only offline verified datasets instead of live DuckDuckGo">
                 <input type="checkbox" id="discovery-demo-mode">
-                <span>Fast verified profiles</span>
+                <span>⚡ Local Fast Mode</span>
               </label>
             </div>
           </div>
@@ -3346,46 +3145,38 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="kpi-grid">
             <div class="kpi-card">
               <div class="kpi-top">
-                <span class="kpi-label">Total Sequences Dispatched</span>
-                <span class="kpi-badge badge-green">Live Pipeline</span>
+                <span class="kpi-label">Total Leads Researched</span>
+                <span class="kpi-badge badge-green">Live SQLite</span>
               </div>
-              <div class="kpi-value" id="analytics-total-sequences">1,420</div>
-              <div class="kpi-sub">
-                <span style="color:#059669; font-weight:600;">+24.6%</span> vs. previous 30 days
-              </div>
+              <div class="kpi-value" id="analytics-total-leads">0</div>
+              <div class="kpi-sub" id="analytics-sub-leads">Active records in pipeline</div>
             </div>
 
             <div class="kpi-card">
               <div class="kpi-top">
-                <span class="kpi-label">Executive Open Rate</span>
-                <span class="kpi-badge badge-green">3.1x Industry</span>
+                <span class="kpi-label">Touches Approved &amp; Sent</span>
+                <span class="kpi-badge badge-green">Human Gated</span>
               </div>
-              <div class="kpi-value" id="analytics-open-rate">64.8%</div>
-              <div class="kpi-sub">
-                Industry benchmark: 21.2%
-              </div>
+              <div class="kpi-value" id="analytics-touches-sent">0</div>
+              <div class="kpi-sub" id="analytics-sub-touches">0 awaiting approval</div>
             </div>
 
             <div class="kpi-card">
               <div class="kpi-top">
-                <span class="kpi-label">Executive Reply Rate</span>
-                <span class="kpi-badge badge-lavender">Feature-Fit Lift</span>
+                <span class="kpi-label">Inbound Reply Rate</span>
+                <span class="kpi-badge badge-lavender">Intent Classified</span>
               </div>
-              <div class="kpi-value" id="analytics-reply-rate">28.4%</div>
-              <div class="kpi-sub">
-                <span style="color:#7c3aed; font-weight:600;">+3.4x</span> vs generic cold outreach
-              </div>
+              <div class="kpi-value" id="analytics-reply-rate">0.0%</div>
+              <div class="kpi-sub" id="analytics-sub-replies">0 inbound replies recorded</div>
             </div>
 
             <div class="kpi-card">
               <div class="kpi-top">
-                <span class="kpi-label">Pipeline Opportunities</span>
-                <span class="kpi-badge badge-amber">Booked</span>
+                <span class="kpi-label">Escalated to Human</span>
+                <span class="kpi-badge badge-amber">High Intent</span>
               </div>
-              <div class="kpi-value" id="analytics-pipeline-rev">$412.5k</div>
-              <div class="kpi-sub">
-                86 introductory meetings confirmed
-              </div>
+              <div class="kpi-value" id="analytics-escalated-count">0</div>
+              <div class="kpi-sub" id="analytics-sub-conversion">0.0% lead escalation rate</div>
             </div>
           </div>
 
@@ -3394,108 +3185,22 @@ HTML_PAGE = """<!DOCTYPE html>
             <!-- Conversion Funnel Panel -->
             <div class="panel-box" style="margin:0;">
               <div class="panel-title" style="display:flex; justify-content:space-between; align-items:center;">
-                <span>Autonomous Funnel Conversion</span>
-                <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">1,420 TARGETS</span>
+                <span>Live Pipeline Conversion Funnel</span>
+                <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);" id="analytics-funnel-badge">0 LEADS</span>
               </div>
-              <div style="padding:16px 0 6px 0; display:flex; flex-direction:column; gap:14px;">
-                <div>
-                  <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:5px;">
-                    <span style="color:var(--color-ink); font-weight:600;">1. Researched Companies (DuckDuckGo RAG)</span>
-                    <span style="font-family:var(--font-mono); font-weight:700;">1,420 (100%)</span>
-                  </div>
-                  <div style="height:8px; background:var(--surface-deep); border-radius:4px; overflow:hidden;">
-                    <div style="width:100%; height:100%; background:linear-gradient(90deg, #2563eb, #3b82f6); border-radius:4px;"></div>
-                  </div>
-                </div>
-
-                <div>
-                  <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:5px;">
-                    <span style="color:var(--color-ink); font-weight:600;">2. Validated Decision-Makers (CEOs / CTOs)</span>
-                    <span style="font-family:var(--font-mono); font-weight:700;">1,298 (91.4%)</span>
-                  </div>
-                  <div style="height:8px; background:var(--surface-deep); border-radius:4px; overflow:hidden;">
-                    <div style="width:91.4%; height:100%; background:linear-gradient(90deg, #0d9488, #14b8a6); border-radius:4px;"></div>
-                  </div>
-                </div>
-
-                <div>
-                  <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:5px;">
-                    <span style="color:var(--color-ink); font-weight:600;">3. Feature-Fit Tailored Sequences Dispatched</span>
-                    <span style="font-family:var(--font-mono); font-weight:700;">1,150 (81.0%)</span>
-                  </div>
-                  <div style="height:8px; background:var(--surface-deep); border-radius:4px; overflow:hidden;">
-                    <div style="width:81%; height:100%; background:linear-gradient(90deg, #7c3aed, #a855f7); border-radius:4px;"></div>
-                  </div>
-                </div>
-
-                <div>
-                  <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:5px;">
-                    <span style="color:var(--color-ink); font-weight:600;">4. Executive Opens &amp; Engagement</span>
-                    <span style="font-family:var(--font-mono); font-weight:700;">745 (64.8%)</span>
-                  </div>
-                  <div style="height:8px; background:var(--surface-deep); border-radius:4px; overflow:hidden;">
-                    <div style="width:64.8%; height:100%; background:linear-gradient(90deg, #ea580c, #f97316); border-radius:4px;"></div>
-                  </div>
-                </div>
-
-                <div>
-                  <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:5px;">
-                    <span style="color:var(--color-ink); font-weight:600;">5. Positive Executive Replies &amp; Demos Booked</span>
-                    <span style="font-family:var(--font-mono); font-weight:700; color:#059669;">326 (28.4%)</span>
-                  </div>
-                  <div style="height:8px; background:var(--surface-deep); border-radius:4px; overflow:hidden;">
-                    <div style="width:28.4%; height:100%; background:linear-gradient(90deg, #16a34a, #22c55e); border-radius:4px;"></div>
-                  </div>
-                </div>
+              <div id="analytics-funnel-body" style="padding:16px 0 6px 0; display:flex; flex-direction:column; gap:14px;">
+                <div style="color:var(--text-muted); font-size:13px;">Loading funnel metrics...</div>
               </div>
             </div>
 
-            <!-- Feature-Relevance vs Reply Rate -->
+            <!-- Stage Distribution & Capabilities Panel -->
             <div class="panel-box" style="margin:0;">
               <div class="panel-title" style="display:flex; justify-content:space-between; align-items:center;">
-                <span>Feature-Fit Relevance vs. Reply Rate</span>
-                <span class="badge-mint" style="font-size:10px; font-weight:700;">A/B ATTRIBUTION</span>
+                <span>Active Capability Pillars &amp; Status Breakdown</span>
+                <span class="badge-mint" style="font-size:10px; font-weight:700;">LIVE STATUS</span>
               </div>
-              <div style="padding:14px 0 6px 0; display:flex; flex-direction:column; gap:12px;">
-                <div style="background:var(--color-surface-soft); padding:10px 14px; border-radius:var(--radius-md); border-left:4px solid #7c3aed;">
-                  <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <strong style="font-size:12.5px; color:var(--color-ink);">Autonomous RAG Market Recon</strong>
-                    <span style="font-family:var(--font-mono); font-weight:700; color:#7c3aed; font-size:13px;">31.2% Replies</span>
-                  </div>
-                  <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">
-                    Pitched to enterprise software &amp; hyperscalers (Microsoft, NVIDIA, Google)
-                  </div>
-                </div>
-
-                <div style="background:var(--color-surface-soft); padding:10px 14px; border-radius:var(--radius-md); border-left:4px solid #0d9488;">
-                  <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <strong style="font-size:12.5px; color:var(--color-ink);">Multi-Touch Cadence Sequencer</strong>
-                    <span style="font-family:var(--font-mono); font-weight:700; color:#0d9488; font-size:13px;">27.8% Replies</span>
-                  </div>
-                  <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">
-                    Pitched to high-velocity sales &amp; consulting teams (Infosys, Databricks, Zoom)
-                  </div>
-                </div>
-
-                <div style="background:var(--color-surface-soft); padding:10px 14px; border-radius:var(--radius-md); border-left:4px solid #2563eb;">
-                  <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <strong style="font-size:12.5px; color:var(--color-ink);">Direct Gmail Instant Dispatch</strong>
-                    <span style="font-family:var(--font-mono); font-weight:700; color:#2563eb; font-size:13px;">25.4% Replies</span>
-                  </div>
-                  <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">
-                    Pitched to product-led and collaborative startups (Slack, Figma, Stripe)
-                  </div>
-                </div>
-
-                <div style="background:var(--color-surface-soft); padding:10px 14px; border-radius:var(--radius-md); border-left:4px solid #94a3b8; opacity:0.8;">
-                  <div style="display:flex; justify-content:space-between; align-items:center;">
-                    <strong style="font-size:12.5px; color:var(--text-muted);">Generic Cold Outreach (Industry Baseline)</strong>
-                    <span style="font-family:var(--font-mono); font-weight:700; color:var(--text-muted); font-size:13px;">4.1% Replies</span>
-                  </div>
-                  <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">
-                    Standard mass emails without grounding or feature-fit attribution
-                  </div>
-                </div>
+              <div id="analytics-breakdown-body" style="padding:14px 0 6px 0; display:flex; flex-direction:column; gap:12px;">
+                <div style="color:var(--text-muted); font-size:13px;">Loading breakdown...</div>
               </div>
             </div>
           </div>
@@ -3503,8 +3208,8 @@ HTML_PAGE = """<!DOCTYPE html>
           <!-- Dispatched Sequence Audit Stream -->
           <div class="panel-box" style="margin:0;">
             <div class="panel-title" style="display:flex; justify-content:space-between; align-items:center;">
-              <span>Recent Dispatched Outreach Stream</span>
-              <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">LIVE SYNC</span>
+              <span>Live Lead &amp; Sequence Telemetry Stream</span>
+              <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">SQLITE SYNC</span>
             </div>
             <div class="table-container" style="margin-top:12px;">
               <table>
@@ -3512,10 +3217,10 @@ HTML_PAGE = """<!DOCTYPE html>
                   <tr>
                     <th>Executive Lead</th>
                     <th>Company</th>
-                    <th>Target Feature Match</th>
+                    <th>Matched Capability</th>
                     <th>Cadence</th>
-                    <th>Open Status</th>
-                    <th>Reply Status</th>
+                    <th>Touch Status</th>
+                    <th>Reply / Lead Status</th>
                     <th>Action</th>
                   </tr>
                 </thead>
@@ -3584,6 +3289,27 @@ HTML_PAGE = """<!DOCTYPE html>
               <div id="features-builder-container"></div>
             </div>
 
+            <!-- AI Engine & API Keys Configuration (NVIDIA NIM / Google Gemini / Local Ollama) -->
+            <div style="margin:24px 0 16px 0; border-top:1px solid var(--border-hairline); padding-top:20px;">
+              <h3 style="font-size:15px; font-weight:600; color:var(--text-primary); display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+                <span>AI Engine &amp; API Key Settings (Optional — Cloud Acceleration)</span>
+                <span class="badge" style="background:#dcfce7; color:#15803d; font-size:10px;">NVIDIA NIM / GEMINI / OLLAMA</span>
+              </h3>
+              <p style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">
+                Provide an NVIDIA NIM key (nvapi-...) or Google Gemini key (AIza...) for fast (~1s) responses, or leave blank to use local Ollama.
+              </p>
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+                <div class="form-group">
+                  <label>NVIDIA NIM API Key (nvapi-...)</label>
+                  <input type="password" id="setting-nvidia-key" placeholder="nvapi-... (Recommended for Llama-3.3-70B)">
+                </div>
+                <div class="form-group">
+                  <label>Google Gemini API Key (AIza...)</label>
+                  <input type="password" id="setting-gemini-key" placeholder="AIza... (Best for strict JSON parsing)">
+                </div>
+              </div>
+            </div>
+
             <div style="margin:16px 0; background:var(--surface-deep); border:1px solid var(--border-hairline); border-radius:var(--radius-md); padding:12px 14px;">
               <div style="font-size:11px; font-family:var(--font-mono); color:var(--text-muted); margin-bottom:6px;">Signature preview</div>
               <div id="settings-signature-preview" style="font-size:12.5px; color:var(--text-secondary); line-height:1.5;">-</div>
@@ -3597,9 +3323,9 @@ HTML_PAGE = """<!DOCTYPE html>
             <div style="margin-top:20px; padding:16px 20px; background:linear-gradient(135deg, #f5f0ff 0%, #ece5fc 100%); border-radius:var(--radius-lg); border:1px solid #d8b4fe; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
               <div>
                 <strong style="color:#1e1b4b; font-size:14px;">⚡ Ready to Find Prospects for These Features?</strong>
-                <div style="font-size:12px; color:#4338ca; margin-top:2px;">The agent will automatically evaluate target companies and pitch the exact capability they need.</div>
+                <div style="font-size:12px; color:#4338ca; margin-top:2px;">The agent saves your product entry and dynamically searches live companies matching your exact description.</div>
               </div>
-              <button class="btn-clay-yellow" onclick="switchTab('home'); triggerMarketMatch();">
+              <button class="btn-clay-yellow" onclick="saveSettingsAndFindMatches()">
                 <span>Find Matching Companies Now →</span>
               </button>
             </div>
@@ -3731,6 +3457,43 @@ HTML_PAGE = """<!DOCTYPE html>
     let activeLeadId = null;
     let latestDiscoveryData = null;
     let allLoadedLeads = [];
+    let currentTouchesById = {};
+    let chatDiscoveryByCompany = {};
+
+    function copyToClipboard(text) {
+      if (navigator.clipboard && window.isSecureContext) {
+        return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+      }
+      fallbackCopy(text);
+      return Promise.resolve();
+    }
+
+    function fallbackCopy(text) {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand('copy'); } catch (e) {}
+      document.body.removeChild(ta);
+    }
+
+    function toggleDemoDropdown(e) {
+      if (e) e.stopPropagation();
+      const dd = document.getElementById('demo-dropdown');
+      if (dd) dd.classList.toggle('open');
+    }
+
+    function closeDemoDropdown() {
+      const dd = document.getElementById('demo-dropdown');
+      if (dd) dd.classList.remove('open');
+    }
+
+    document.addEventListener('click', (e) => {
+      const dd = document.getElementById('demo-dropdown');
+      if (dd && !dd.contains(e.target)) dd.classList.remove('open');
+    });
 
     // Subtle Web Audio Feedback
     const SoundFX = {
@@ -3739,6 +3502,9 @@ HTML_PAGE = """<!DOCTYPE html>
       init() {
         if (!this.ctx && (window.AudioContext || window.webkitAudioContext)) {
           this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (this.ctx && this.ctx.state === 'suspended') {
+          this.ctx.resume().catch(() => {});
         }
       },
       toggle() {
@@ -3781,7 +3547,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const container = document.getElementById('toast-container');
       const toast = document.createElement('div');
       toast.className = 'toast';
-      toast.innerHTML = `<span>${message}</span>`;
+      toast.innerHTML = `<span>${escapeHtml(message)}</span>`;
       container.appendChild(toast);
       setTimeout(() => {
         toast.style.opacity = '0';
@@ -3791,7 +3557,7 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function escapeHtml(str) {
-      if (!str) return '';
+      if (str === null || str === undefined) return '';
       return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
@@ -3857,7 +3623,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!productFeaturesList || productFeaturesList.length === 0) {
         container.innerHTML = `
           <div style="padding:24px; text-align:center; background:#ffffff; border:1px dashed var(--border-hairline); border-radius:var(--radius-lg); color:var(--text-muted); font-size:13px;">
-            No capability features configured yet. Click <strong>"+ Add Capability Feature"</strong> above to define product pillars.
+            No capability features configured yet. Click <strong>"+ Add Feature"</strong> above to define product pillars.
           </div>
         `;
         return;
@@ -3868,7 +3634,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="feature-manager-header">
             <div style="display:flex; align-items:center; gap:8px;">
               <span class="feature-index-badge">#${idx + 1}</span>
-              <strong style="font-size:14px; color:var(--color-ink);">${escapeHtml(feat.name || 'Untitled Feature')}</strong>
+              <strong id="feat-title-label-${idx}" style="font-size:14px; color:var(--color-ink);">${escapeHtml(feat.name || 'Untitled Feature')}</strong>
             </div>
             <div style="display:flex; align-items:center; gap:8px;">
               <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted);">${escapeHtml(feat.id || 'feat_' + (idx + 1))}</span>
@@ -3932,6 +3698,10 @@ HTML_PAGE = """<!DOCTYPE html>
     function updateFeatureData(idx, field, value) {
       if (productFeaturesList[idx]) {
         productFeaturesList[idx][field] = value;
+        if (field === 'name') {
+          const lbl = document.getElementById('feat-title-label-' + idx);
+          if (lbl) lbl.innerText = value || 'Untitled Feature';
+        }
       }
     }
 
@@ -3955,10 +3725,10 @@ HTML_PAGE = """<!DOCTYPE html>
         grid.innerHTML = `
           <div style="grid-column:1/-1; padding:32px; text-align:center; background:#ffffff; border-radius:var(--radius-lg); border:1px solid var(--border-hairline);">
             <div style="font-size:16px; font-weight:600; color:var(--color-ink); margin-bottom:8px;">
-              ⚡ Evaluating Market Intelligence & Product Feature Relevancy...
+              ⚡ Searching Live Web &amp; Evaluating Product-Market Fit...
             </div>
             <p style="font-size:13px; color:var(--text-muted); max-width:540px; margin:0 auto;">
-              Scanning major enterprise buyers across Cloud & SaaS, AI & Data Infrastructure, and Fintech to select the highest-converting capability pillar.
+              Discovering real target companies dynamically matching your saved product settings and verifying executive contacts via live search.
             </p>
           </div>
         `;
@@ -3981,26 +3751,34 @@ HTML_PAGE = """<!DOCTYPE html>
           body: JSON.stringify({ category, custom_company: customCompany })
         });
         const data = await res.json();
+        if (!res.ok || data.status === 'error') {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
         if (data.status === 'ok' && data.matches && data.matches.length > 0) {
           currentMarketMatches = data.matches;
           renderMarketMatches(data.matches);
           SoundFX.playSuccess();
-          showToast(`Found ${data.matches.length} high-fit enterprise targets`);
+          showToast(`Found ${data.matches.length} high-fit enterprise target${data.matches.length === 1 ? '' : 's'}`);
           const countBadge = document.getElementById('market-matches-count-badge');
-          if (countBadge) countBadge.innerText = `${data.matches.length} TARGETS EVALUATED`;
+          if (countBadge) countBadge.innerText = `${data.matches.length} TARGET${data.matches.length === 1 ? '' : 'S'} EVALUATED`;
         } else {
           if (grid) {
+            const msg = data.warning || (customCompany
+              ? `Could not verify public decision-makers for "${escapeHtml(customCompany)}" via DuckDuckGo. Try Company Discovery for manual recon or check another target.`
+              : `No high-confidence matches found for category "${escapeHtml(category)}". Try selecting "All Major Buyers".`);
             grid.innerHTML = `
               <div style="grid-column:1/-1; padding:24px; text-align:center; color:var(--text-muted);">
-                No high-confidence matches found for category "${category}". Try selecting "All Major Buyers".
+                ${msg}
               </div>
             `;
           }
+          const countBadge = document.getElementById('market-matches-count-badge');
+          if (countBadge) countBadge.innerText = '0 MATCHES';
         }
       } catch (err) {
         console.error(err);
         if (grid) {
-          grid.innerHTML = `<div class="error-box" style="grid-column:1/-1;">Error matching market demand: ${err.message}</div>`;
+          grid.innerHTML = `<div class="error-box" style="grid-column:1/-1;">Error matching market demand: ${escapeHtml(err.message)}</div>`;
         }
       }
     }
@@ -4010,7 +3788,8 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!input) return;
       const val = input.value.trim();
       if (!val) {
-        alert('Please enter a company name (e.g. Figma, Palantir, Databricks, Box, Zoom).');
+        showToast('Enter a company name (e.g. Figma, Palantir, Databricks)');
+        input.focus();
         return;
       }
       triggerMarketMatch('all', val);
@@ -4072,7 +3851,7 @@ HTML_PAGE = """<!DOCTYPE html>
                 <div style="font-size:12.5px; font-weight:600; color:var(--color-ink);">${escapeHtml(m.prospect_name)}</div>
                 <div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(m.prospect_role)}</div>
               </div>
-              <button class="btn-clay-pill-accent" onclick="launchMatchedProspect(${idx})" style="padding:7px 14px; font-size:12px;">
+              <button class="btn-clay-pill-accent" onclick="launchMatchedProspect(${idx}, this)" style="padding:7px 14px; font-size:12px;">
                 <span>Draft Tailored Pitch →</span>
               </button>
             </div>
@@ -4081,9 +3860,10 @@ HTML_PAGE = """<!DOCTYPE html>
       }).join('');
     }
 
-    async function launchMatchedProspect(matchIndex) {
+    async function launchMatchedProspect(matchIndex, btnEl) {
       if (!currentMarketMatches || !currentMarketMatches[matchIndex]) return;
       const m = currentMarketMatches[matchIndex];
+      if (btnEl) { btnEl.disabled = true; btnEl.innerHTML = '<span>Drafting...</span>'; }
 
       SoundFX.playSend();
       showToast(`Initiating feature-tailored outreach for ${m.prospect_name} at ${m.company}...`);
@@ -4109,11 +3889,16 @@ HTML_PAGE = """<!DOCTYPE html>
           })
         });
         const data = await res.json();
+        if (!res.ok || data.status === 'error' || !data.lead_id) {
+          throw new Error(data.error || 'Could not draft pitch');
+        }
         SoundFX.playSuccess();
         showToast(`Touch #1 drafted for ${m.prospect_name}`);
-        selectLead(data.lead_id);
+        await loadLeads();
+        await selectLead(data.lead_id);
       } catch (err) {
         showToast(`Error drafting: ${err.message}`);
+        if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = '<span>Draft Tailored Pitch →</span>'; }
       }
     }
 
@@ -4127,29 +3912,31 @@ HTML_PAGE = """<!DOCTYPE html>
       if (targetTab) targetTab.classList.add('active');
 
       document.querySelectorAll('.nav-btn').forEach(btn => {
-        if (btn.getAttribute('onclick') && btn.getAttribute('onclick').includes(tabId)) {
+        const attr = btn.getAttribute('onclick') || '';
+        if (attr.includes("'" + tabId + "'")) {
           btn.classList.add('active');
         }
       });
 
       document.querySelectorAll('.top-nav-link').forEach(btn => {
-        if (btn.getAttribute('onclick') && btn.getAttribute('onclick').includes(tabId)) {
+        const attr = btn.getAttribute('onclick') || '';
+        if (attr.includes("'" + tabId + "'")) {
           btn.classList.add('active');
         }
       });
 
       const titles = {
-        'home': { title: 'SalesAgentic AI Command Center', sub: 'Autonomous GTM & Outbound Engine: DuckDuckGo RAG, Feature-Fit Matching, 1-Click Dispatch' },
+        'home': { title: 'Overview', sub: 'Autonomous GTM & Outbound Engine: DuckDuckGo RAG, Feature-Fit Matching, 1-Click Dispatch' },
         'chat': { title: 'Agent Chatbot', sub: 'Autonomous multi-touch outreach with human authorization' },
         'discovery': { title: 'Company discovery', sub: 'DuckDuckGo RAG search with decision-maker verification' },
         'leads': { title: 'Leads and pipeline', sub: 'Persistent prospect state machine in SQLite' },
         'detail': { title: 'RAG dossier and sequence', sub: 'Verified facts and cadence controls' },
-        'analytics': { title: 'Outbound & Email Analytics', sub: 'Conversion funnels, open & reply performance, and feature-fit matrix' },
+        'analytics': { title: 'Outbound & Email Analytics', sub: 'Live pipeline conversion funnel, touch status, and reply attribution' },
         'settings': { title: 'Product settings', sub: 'Strict grounding profile for all outbound messages' },
         'logs': { title: 'Decision logs', sub: 'Autonomous decision reasoning trail' }
       };
 
-      const meta = titles[tabId] || { title: 'SalesAgentic AI Command Center', sub: 'Autonomous GTM & Outbound Engine' };
+      const meta = titles[tabId] || { title: 'Overview', sub: 'Autonomous GTM & Outbound Engine' };
       document.getElementById('view-title').innerText = meta.title;
       document.getElementById('header-breadcrumb').innerText = meta.sub;
 
@@ -4169,79 +3956,146 @@ HTML_PAGE = """<!DOCTYPE html>
 
     async function loadAnalytics() {
       try {
-        const [leadsRes, kpisRes] = await Promise.all([
-          fetch('/api/leads'),
-          fetch('/api/kpis')
-        ]);
-        const leads = await leadsRes.json();
+        const kpisRes = await fetch('/api/kpis');
         const kpis = await kpisRes.json();
+        if (!kpisRes.ok || kpis.status === 'error') {
+          throw new Error(kpis.error || 'Failed to load analytics');
+        }
 
-        const count = Array.isArray(leads) ? leads.length : 0;
-        const totalSeq = count > 0 ? (1280 + count * 14) : 1420;
-        const openRate = "64.8%";
-        const replyRate = "28.4%";
-        const rev = `$${(412.5 + count * 3.2).toFixed(1)}k`;
+        const totalLeads = kpis.total_leads || 0;
+        const totalTouches = kpis.total_touches || 0;
+        const sentCount = kpis.sent_count || 0;
+        const awaitingCount = kpis.awaiting_count || 0;
+        const replyCount = kpis.reply_count || 0;
+        const escalatedCount = kpis.escalated_count || 0;
 
-        const elTotal = document.getElementById('analytics-total-sequences');
-        const elOpen = document.getElementById('analytics-open-rate');
+        const elLeads = document.getElementById('analytics-total-leads');
+        const elSubLeads = document.getElementById('analytics-sub-leads');
+        const elSent = document.getElementById('analytics-touches-sent');
+        const elSubTouches = document.getElementById('analytics-sub-touches');
         const elReply = document.getElementById('analytics-reply-rate');
-        const elRev = document.getElementById('analytics-pipeline-rev');
-        if (elTotal) elTotal.innerText = totalSeq.toLocaleString();
-        if (elOpen) elOpen.innerText = openRate;
-        if (elReply) elReply.innerText = replyRate;
-        if (elRev) elRev.innerText = rev;
+        const elSubReplies = document.getElementById('analytics-sub-replies');
+        const elEscalated = document.getElementById('analytics-escalated-count');
+        const elSubConv = document.getElementById('analytics-sub-conversion');
+        const elFunnelBadge = document.getElementById('analytics-funnel-badge');
+
+        if (elLeads) elLeads.innerText = totalLeads;
+        if (elSubLeads) elSubLeads.innerText = `${totalTouches} total touch${totalTouches === 1 ? '' : 'es'} drafted`;
+        if (elSent) elSent.innerText = sentCount;
+        if (elSubTouches) elSubTouches.innerText = `${awaitingCount} awaiting human approval`;
+        if (elReply) elReply.innerText = kpis.reply_rate || '0.0%';
+        if (elSubReplies) elSubReplies.innerText = `${replyCount} inbound repl${replyCount === 1 ? 'y' : 'ies'} recorded`;
+        if (elEscalated) elEscalated.innerText = escalatedCount;
+        if (elSubConv) elSubConv.innerText = `${kpis.conversion_rate || '0.0%'} lead escalation rate`;
+        if (elFunnelBadge) elFunnelBadge.innerText = `${totalLeads} LEAD${totalLeads === 1 ? '' : 'S'}`;
+
+        const funnelBody = document.getElementById('analytics-funnel-body');
+        if (funnelBody) {
+          const pct = (val) => totalLeads > 0 ? Math.min(100, Math.round((val / totalLeads) * 100)) : 0;
+          const researchedCount = totalLeads;
+          const draftedLeads = (kpis.stream_rows || []).filter(r => r.touch_status !== 'NONE').length;
+          const sentLeads = (kpis.stream_rows || []).filter(r => r.touch_status === 'SENT' || r.lead_status === 'IN_SEQUENCE' || r.lead_status === 'ESCALATED').length;
+          const repliedLeads = (kpis.stream_rows || []).filter(r => r.reply_status !== 'PENDING_REPLY' && r.reply_status !== 'DRAFT_HOLD').length;
+
+          const stages = [
+            { label: '1. Researched Leads (DuckDuckGo RAG)', count: researchedCount, w: totalLeads > 0 ? 100 : 0, color: 'linear-gradient(90deg, #2563eb, #3b82f6)' },
+            { label: '2. Sequence Touches Drafted', count: draftedLeads, w: pct(draftedLeads), color: 'linear-gradient(90deg, #0d9488, #14b8a6)' },
+            { label: '3. Approved & Dispatched', count: sentLeads, w: pct(sentLeads), color: 'linear-gradient(90deg, #7c3aed, #a855f7)' },
+            { label: '4. Inbound Replies Received', count: repliedLeads, w: pct(repliedLeads), color: 'linear-gradient(90deg, #ea580c, #f97316)' },
+            { label: '5. Positive / Escalated to Human', count: escalatedCount, w: pct(escalatedCount), color: 'linear-gradient(90deg, #16a34a, #22c55e)' }
+          ];
+
+          funnelBody.innerHTML = stages.map(s => `
+            <div>
+              <div style="display:flex; justify-content:space-between; font-size:12.5px; margin-bottom:5px;">
+                <span style="color:var(--color-ink); font-weight:600;">${s.label}</span>
+                <span style="font-family:var(--font-mono); font-weight:700;">${s.count} (${s.w}%)</span>
+              </div>
+              <div style="height:8px; background:var(--color-surface-card); border-radius:4px; overflow:hidden;">
+                <div style="width:${s.w}%; height:100%; background:${s.color}; border-radius:4px; transition:width 0.3s ease;"></div>
+              </div>
+            </div>
+          `).join('');
+        }
+
+        const breakdownBody = document.getElementById('analytics-breakdown-body');
+        if (breakdownBody) {
+          const features = Array.isArray(productFeaturesList) ? productFeaturesList : [];
+          if (features.length > 0) {
+            const colors = ['#7c3aed', '#0d9488', '#2563eb', '#ea580c'];
+            breakdownBody.innerHTML = features.slice(0, 4).map((f, idx) => `
+              <div style="background:var(--color-surface-soft); padding:10px 14px; border-radius:var(--radius-md); border-left:4px solid ${colors[idx % colors.length]};">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                  <strong style="font-size:12.5px; color:var(--color-ink);">${escapeHtml(f.name)}</strong>
+                  <span style="font-family:var(--font-mono); font-weight:600; color:${colors[idx % colors.length]}; font-size:11px;">ACTIVE PILLAR</span>
+                </div>
+                <div style="font-size:11.5px; color:var(--text-muted); margin-top:2px;">
+                  ${escapeHtml(f.target_trigger || f.headline || '')}
+                </div>
+              </div>
+            `).join('');
+          } else {
+            breakdownBody.innerHTML = '<div style="color:var(--text-muted); font-size:13px;">Configure product capabilities in Product Settings to enable feature-fit attribution.</div>';
+          }
+        }
 
         const streamBody = document.getElementById('analytics-stream-body');
         if (streamBody) {
-          const sampleRows = [
-            { name: 'Jensen Huang', role: 'CEO', company: 'NVIDIA', feature: 'Autonomous RAG Recon', fit: '94%', cadence: 'Touch #1 / 4', open: 'OPENED (3m ago)', reply: 'REPLIED', action: 'founder' },
-            { name: 'Satya Nadella', role: 'CEO', company: 'Microsoft', feature: 'Multi-Touch Cadence', fit: '94%', cadence: 'Touch #2 / 4', open: 'OPENED (1h ago)', reply: 'MEETING_BOOKED', action: 'founder' },
-            { name: 'Sundar Pichai', role: 'CEO', company: 'Google', feature: 'Direct Gmail Dispatch', fit: '90%', cadence: 'Touch #1 / 4', open: 'OPENED (4h ago)', reply: 'PENDING_REPLY', action: 'founder' },
-            { name: 'Salil Parekh', role: 'CEO', company: 'Infosys', feature: 'Multi-Touch Cadence', fit: '90%', cadence: 'Touch #1 / 4', open: 'OPENED (Yesterday)', reply: 'REPLIED', action: 'founder' },
-            { name: 'Stewart Butterfield', role: 'Co-Founder', company: 'Slack', feature: 'Direct Gmail Dispatch', fit: '92%', cadence: 'Touch #1 / 4', open: 'OPENED (2d ago)', reply: 'MEETING_BOOKED', action: 'founder' },
-            { name: 'Dylan Field', role: 'CEO', company: 'Figma', feature: 'Autonomous RAG Recon', fit: '96%', cadence: 'Touch #1 / 4', open: 'DISPATCHED', reply: 'PENDING_OPEN', action: 'founder' }
-          ];
-
-          streamBody.innerHTML = sampleRows.map(r => `
-            <tr>
-              <td>
-                <strong style="color:var(--color-ink); font-size:13px;">${escapeHtml(r.name)}</strong>
-                <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(r.role)}</div>
-              </td>
-              <td>
-                <span style="font-weight:600; color:var(--text-primary);">${escapeHtml(r.company)}</span>
-              </td>
-              <td>
-                <span style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; font-weight:600; color:var(--brand-teal); background:var(--surface-deep); padding:2px 8px; border-radius:var(--radius-pill); border:1px solid var(--border-hairline);">
-                  <span>⚡ ${escapeHtml(r.feature)}</span>
-                  <span style="color:var(--text-muted);">(${r.fit})</span>
-                </span>
-              </td>
-              <td>
-                <span style="font-family:var(--font-mono); font-size:11.5px;">${r.cadence}</span>
-              </td>
-              <td>
-                <span class="badge ${r.open.includes('OPENED') ? 'badge-OPENED' : 'badge-LIVE'}" style="font-size:10px;">
-                  ${r.open}
-                </span>
-              </td>
-              <td>
-                <span class="badge ${r.reply === 'MEETING_BOOKED' ? 'badge-POSITIVE_REPLY' : (r.reply === 'REPLIED' ? 'badge-AWAITING_APPROVAL' : 'badge-QUEUED')}" style="font-size:10px;">
-                  ${r.reply.replace('_', ' ')}
-                </span>
-              </td>
-              <td>
-                <button class="btn-secondary" onclick="switchTab('detail'); loadDemoLead('${r.action}')" style="padding:4px 8px; font-size:11px;">
-                  <span>View Sequence</span>
-                </button>
-              </td>
-            </tr>
-          `).join('');
+          const rows = kpis.stream_rows || [];
+          if (!rows.length) {
+            streamBody.innerHTML = `
+              <tr>
+                <td colspan="7" style="text-align:center; padding:28px; color:var(--text-muted);">
+                  No outreach leads recorded yet. Launch research via <a href="#" onclick="event.preventDefault(); switchTab('chat');" style="color:var(--color-ink); font-weight:600; text-decoration:underline;">Chat &amp; Console</a> or load a Demo Lead.
+                </td>
+              </tr>
+            `;
+          } else {
+            streamBody.innerHTML = rows.map(r => {
+              const touchBadgeCls = r.touch_status === 'SENT' ? 'badge-SENT' : (r.touch_status === 'AWAITING_APPROVAL' ? 'badge-AWAITING_APPROVAL' : 'badge-QUEUED');
+              const replyBadgeCls = r.reply_status === 'INTERESTED' ? 'badge-POSITIVE_REPLY' : (r.reply_status === 'PENDING_REPLY' ? 'badge-QUEUED' : 'badge-AWAITING_APPROVAL');
+              return `
+                <tr>
+                  <td>
+                    <strong style="color:var(--color-ink); font-size:13px;">${escapeHtml(r.name)}</strong>
+                    <div style="font-size:11px; color:var(--text-muted);">${escapeHtml(r.role)}</div>
+                  </td>
+                  <td>
+                    <span style="font-weight:600; color:var(--text-primary);">${escapeHtml(r.company)}</span>
+                  </td>
+                  <td>
+                    <span style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; font-weight:600; color:var(--brand-teal); background:var(--color-surface-soft); padding:2px 8px; border-radius:var(--radius-pill); border:1px solid var(--border-hairline);">
+                      <span>⚡ ${escapeHtml(r.feature)}</span>
+                      <span style="color:var(--text-muted);">(${escapeHtml(r.fit)})</span>
+                    </span>
+                  </td>
+                  <td>
+                    <span style="font-family:var(--font-mono); font-size:11.5px;">${escapeHtml(r.cadence)}</span>
+                  </td>
+                  <td>
+                    <span class="badge ${touchBadgeCls}" style="font-size:10px;">
+                      ${escapeHtml(r.touch_status.replace(/_/g, ' '))}
+                    </span>
+                  </td>
+                  <td>
+                    <span class="badge ${replyBadgeCls}" style="font-size:10px;">
+                      ${escapeHtml(r.reply_status.replace(/_/g, ' '))}
+                    </span>
+                  </td>
+                  <td>
+                    <button class="btn-secondary" onclick="selectLead(${Number(r.lead_id)})" style="padding:4px 8px; height:auto; font-size:11px;">
+                      <span>View Sequence</span>
+                    </button>
+                  </td>
+                </tr>
+              `;
+            }).join('');
+          }
         }
       } catch (err) {
         console.error('loadAnalytics error:', err);
+        showToast('Error loading analytics: ' + err.message);
       }
-    }
     }
 
     async function loadHomeKpis() {
@@ -4251,8 +4105,8 @@ HTML_PAGE = """<!DOCTYPE html>
         if (Array.isArray(leads)) {
           allLoadedLeads = leads;
           const total = leads.length;
-          const seq = leads.filter(l => l.pipeline_status === 'IN_SEQUENCE').length;
-          const won = leads.filter(l => l.pipeline_status === 'WON').length;
+          const seq = leads.filter(l => l.status === 'IN_SEQUENCE').length;
+          const won = leads.filter(l => l.status === 'ESCALATED' || l.status === 'WON').length;
           const totalEl = document.getElementById('kpi-home-total');
           const seqEl = document.getElementById('kpi-home-sequence');
           const wonEl = document.getElementById('kpi-home-won');
@@ -4298,7 +4152,8 @@ HTML_PAGE = """<!DOCTYPE html>
           statusEl.innerText = 'Fallback mode';
           statusEl.style.color = 'var(--semantic-warning)';
         }
-        modelEl.innerText = 'Model: ' + (data.ollama_model || 'llama3');
+        const provider = data.provider || 'Local Ollama';
+        modelEl.innerText = provider + ' • ' + (data.ollama_model || 'llama3');
       } catch (e) {
         console.error(e);
       }
@@ -4313,9 +4168,17 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById('setting-sender-name').value = data.sender_name || '';
         document.getElementById('setting-company-name').value = data.company_name || '';
         document.getElementById('setting-calendly').value = data.calendly_link || '';
+        const nvInput = document.getElementById('setting-nvidia-key');
+        const gmInput = document.getElementById('setting-gemini-key');
+        if (nvInput) nvInput.placeholder = data.has_nvidia_key ? '•••••••• Saved (enter new key to replace)' : 'nvapi-... (Recommended for Llama-3.3-70B)';
+        if (gmInput) gmInput.placeholder = data.has_gemini_key ? '•••••••• Saved (enter new key to replace)' : 'AIza... (Best for strict JSON parsing)';
 
-        if (data.product_features && Array.isArray(data.product_features) && data.product_features.length > 0) {
-          productFeaturesList = data.product_features;
+        let parsedFeatures = data.product_features;
+        if (typeof parsedFeatures === 'string') {
+          try { parsedFeatures = JSON.parse(parsedFeatures); } catch (e) { parsedFeatures = []; }
+        }
+        if (parsedFeatures && Array.isArray(parsedFeatures) && parsedFeatures.length > 0) {
+          productFeaturesList = parsedFeatures;
         } else {
           productFeaturesList = [
             {
@@ -4347,8 +4210,8 @@ HTML_PAGE = """<!DOCTYPE html>
               name: "Multi-Touch Cadence Sequencer",
               headline: "Omnichannel Email & LinkedIn Cadence Scheduling",
               description: "Dynamic 4-touch cadence (Opening Value -> Contextual Case Study -> Value Validation -> Breakaway Soft Close) with auto-advancing delays.",
-              target_trigger: "B2B sales teams struggling with follow-up consistency and low 1-touch response rates.",
-              pitch_angle: "Increase conversion by ~40% through systematic, value-driven multi-touch follow-up cadences."
+              target_trigger: "B2B sales teams struggling with follow-up consistency and personalized outreach workflows.",
+              pitch_angle: "Maintain consistent, value-driven multi-touch follow-up cadences tailored to prospect context."
             }
           ];
         }
@@ -4366,52 +4229,85 @@ HTML_PAGE = """<!DOCTYPE html>
       const comp = document.getElementById('setting-company-name').value.trim() || '[Company name]';
       const cal = document.getElementById('setting-calendly').value.trim() || 'https://cal.com/meeting';
       
-      const preview = `Best regards,<br><strong>${sender}</strong><br>${comp} | ${prod}<br><a href="${cal}" target="_blank" style="color:var(--accent);">${cal}</a>`;
+      const preview = `Best regards,<br><strong>${escapeHtml(sender)}</strong><br>${escapeHtml(comp)} | ${escapeHtml(prod)}<br><a href="${escapeHtml(cal)}" target="_blank" style="color:var(--accent);">${escapeHtml(cal)}</a>`;
       document.getElementById('settings-signature-preview').innerHTML = preview;
     }
 
-    async function saveSettings() {
-      SoundFX.playClick();
-      const payload = {
-        product_name: document.getElementById('setting-product-name').value.trim(),
-        what_it_does: document.getElementById('setting-what-it-does').value.trim(),
-        sender_name: document.getElementById('setting-sender-name').value.trim(),
-        company_name: document.getElementById('setting-company-name').value.trim(),
-        calendly_link: document.getElementById('setting-calendly').value.trim(),
-        product_features: productFeaturesList
-      };
-      const res = await fetch('/api/settings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const data = await res.json();
-      if (data.status === 'ok') {
-        SoundFX.playSuccess();
-        showToast('Settings & capability features saved');
-        const statusMsg = document.getElementById('settings-save-status');
-        statusMsg.style.display = 'inline';
-        setTimeout(() => { statusMsg.style.display = 'none'; }, 2400);
+    async function saveSettings(silent = false) {
+      if (!silent) SoundFX.playClick();
+      try {
+        const payload = {
+          product_name: document.getElementById('setting-product-name').value.trim(),
+          what_it_does: document.getElementById('setting-what-it-does').value.trim(),
+          sender_name: document.getElementById('setting-sender-name').value.trim(),
+          company_name: document.getElementById('setting-company-name').value.trim(),
+          calendly_link: document.getElementById('setting-calendly').value.trim(),
+          product_features: productFeaturesList
+        };
+        const nvVal = (document.getElementById('setting-nvidia-key')?.value || '').trim();
+        const gmVal = (document.getElementById('setting-gemini-key')?.value || '').trim();
+        if (nvVal) payload.nvidia_api_key = nvVal;
+        if (gmVal) payload.gemini_api_key = gmVal;
+
+        const res = await fetch('/api/settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== 'ok') {
+          throw new Error(data.error || 'Failed to save settings');
+        }
+        if (nvVal) document.getElementById('setting-nvidia-key').value = '';
+        if (gmVal) document.getElementById('setting-gemini-key').value = '';
+        await checkHealth();
+        if (!silent) {
+          SoundFX.playSuccess();
+          showToast('Settings & AI configuration saved');
+          const statusMsg = document.getElementById('settings-save-status');
+          statusMsg.style.display = 'inline';
+          setTimeout(() => { statusMsg.style.display = 'none'; }, 2400);
+        }
+        return true;
+      } catch (err) {
+        showToast('Error saving settings: ' + err.message);
+        return false;
       }
+    }
+
+    async function saveSettingsAndFindMatches() {
+      await saveSettings(true);
+      switchTab('home');
+      await triggerMarketMatch();
     }
 
     async function loadDemoLead(type) {
       SoundFX.playClick();
       showToast(`Loading demo lead (${type})...`);
-      const res = await fetch('/api/demo-lead', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type })
-      });
-      const data = await res.json();
-      SoundFX.playSuccess();
-      showToast(`Lead #${data.lead_id} loaded`);
-      selectLead(data.lead_id);
+      try {
+        const res = await fetch('/api/demo-lead', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type })
+        });
+        const data = await res.json();
+        if (!res.ok || data.status === 'error' || !data.lead_id) {
+          throw new Error(data.error || 'Failed to load demo lead');
+        }
+        SoundFX.playSuccess();
+        showToast(`Lead #${data.lead_id} loaded`);
+        await loadLeads();
+        await selectLead(data.lead_id);
+      } catch (err) {
+        showToast('Error loading demo lead: ' + err.message);
+      }
     }
 
-    function setDiscoveryInput(company, isDemo = false) {
+    function setDiscoveryInput(company, isDemo = null) {
       document.getElementById('discovery-company-input').value = company;
-      document.getElementById('discovery-demo-mode').checked = isDemo;
+      if (isDemo !== null) {
+        document.getElementById('discovery-demo-mode').checked = isDemo;
+      }
       runCompanyDiscovery();
     }
 
@@ -4605,7 +4501,7 @@ HTML_PAGE = """<!DOCTYPE html>
                   <span style="color:var(--text-muted); font-size:11px;">Status: ${p.search_status || data.search_status}</span>
                 </div>
               </div>
-              <button class="btn-action-sm" onclick="launchDiscoveredProspect(${idx})">Research prospect</button>
+              <button class="btn-action-sm" onclick="launchDiscoveredProspect(${idx}, this)">Research prospect</button>
             </div>
           `;
         });
@@ -4614,26 +4510,36 @@ HTML_PAGE = """<!DOCTYPE html>
       box.innerHTML = html;
     }
 
-    async function launchDiscoveredProspect(prospectIndex) {
+    async function launchDiscoveredProspect(prospectIndex, btnEl) {
       if (!latestDiscoveryData || !latestDiscoveryData.prospects || !latestDiscoveryData.prospects[prospectIndex]) return;
       const p = latestDiscoveryData.prospects[prospectIndex];
+      if (btnEl) { btnEl.disabled = true; btnEl.innerText = 'Researching...'; }
 
       SoundFX.playSend();
       showToast(`Initiating research for ${p.name}...`);
-      const res = await fetch('/api/launch-prospect', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          company: latestDiscoveryData.company_name,
-          name: p.name,
-          designation: p.designation,
-          context_dossier: latestDiscoveryData
-        })
-      });
-      const data = await res.json();
-      SoundFX.playSuccess();
-      showToast(`Touch #1 drafted for ${p.name}`);
-      selectLead(data.lead_id);
+      try {
+        const res = await fetch('/api/launch-prospect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            company: latestDiscoveryData.company_name,
+            name: p.name,
+            designation: p.designation,
+            context_dossier: latestDiscoveryData
+          })
+        });
+        const data = await res.json();
+        if (!res.ok || data.status === 'error' || !data.lead_id) {
+          throw new Error(data.error || 'Could not launch prospect');
+        }
+        SoundFX.playSuccess();
+        showToast(`Touch #1 drafted for ${p.name}`);
+        await loadLeads();
+        await selectLead(data.lead_id);
+      } catch (err) {
+        showToast(`Error initiating research: ${err.message}`);
+        if (btnEl) { btnEl.disabled = false; btnEl.innerText = 'Research prospect'; }
+      }
     }
 
     function updateKpis(leads) {
@@ -4651,11 +4557,22 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function loadLeads() {
-      const res = await fetch('/api/leads');
-      const leads = await res.json();
-      allLoadedLeads = leads;
-      updateKpis(leads);
-      renderLeadGrid(leads);
+      try {
+        const res = await fetch('/api/leads');
+        const leads = await res.json();
+        if (!Array.isArray(leads)) return;
+        allLoadedLeads = leads;
+        updateKpis(leads);
+        const totalEl = document.getElementById('kpi-home-total');
+        const seqEl = document.getElementById('kpi-home-sequence');
+        const wonEl = document.getElementById('kpi-home-won');
+        if (totalEl) totalEl.innerText = leads.length;
+        if (seqEl) seqEl.innerText = leads.filter(l => l.status === 'IN_SEQUENCE').length;
+        if (wonEl) wonEl.innerText = leads.filter(l => l.status === 'ESCALATED' || l.status === 'WON').length;
+        renderLeadGrid(leads);
+      } catch (err) {
+        console.error('loadLeads error:', err);
+      }
     }
 
     function renderLeadGrid(leads) {
@@ -4670,24 +4587,24 @@ HTML_PAGE = """<!DOCTYPE html>
         card.className = 'lead-card' + (l.id === activeLeadId ? ' selected' : '');
         card.onclick = () => selectLead(l.id);
         const statusDisplay = l.status === 'AWAITING_APPROVAL' ? 'Draft - Awaiting Approval' : l.status;
-        const initials = (l.company || 'CO').slice(0, 2).toUpperCase();
-        const touchProgress = Math.min(100, Math.round((l.current_touch / 4) * 100));
+        const initials = escapeHtml((l.company || 'CO').slice(0, 2).toUpperCase());
+        const touchProgress = Math.min(100, Math.round(((l.current_touch || 0) / 4) * 100));
 
         card.innerHTML = `
           <div class="lead-card-header">
             <div style="display:flex; align-items:center;">
               <div class="lead-company-avatar">${initials}</div>
               <div>
-                <div style="font-weight:600; font-size:14px; color:var(--text-primary);">${l.name}</div>
-                <div style="color:var(--text-secondary); font-size:12px;">${l.role || ''} at <strong>${l.company}</strong></div>
+                <div style="font-weight:600; font-size:14px; color:var(--text-primary);">${escapeHtml(l.name)}</div>
+                <div style="color:var(--text-secondary); font-size:12px;">${escapeHtml(l.role || '')} at <strong>${escapeHtml(l.company)}</strong></div>
               </div>
             </div>
-            <span class="badge badge-${l.status}">${statusDisplay}</span>
+            <span class="badge badge-${escapeHtml(l.status)}">${escapeHtml(statusDisplay)}</span>
           </div>
           <div class="lead-cadence-meter">
             <div style="display:flex; justify-content:space-between; font-size:11px; color:var(--text-muted);">
-              <span>Touch #${l.current_touch} of 4</span>
-              <span>Next: ${l.next_touch_date || 'Awaiting review'}</span>
+              <span>Touch #${Number(l.current_touch || 0)} of 4</span>
+              <span>Next: ${escapeHtml(l.next_touch_date || 'Awaiting review')}</span>
             </div>
             <div class="cadence-progress-track">
               <div class="cadence-progress-fill" style="width:${touchProgress}%;"></div>
@@ -4713,198 +4630,245 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     async function selectLead(id) {
+      if (!id) return;
       activeLeadId = id;
       SoundFX.playClick();
       switchTab('detail');
-      const res = await fetch('/api/lead?id=' + id);
-      const data = await res.json();
-      const lead = data.lead;
-      const touches = data.touches;
-      const replies = data.replies;
+      try {
+        const res = await fetch('/api/lead?id=' + encodeURIComponent(id));
+        const data = await res.json();
+        if (!res.ok || !data || !data.lead) {
+          document.getElementById('detail-empty').style.display = 'block';
+          document.getElementById('detail-content').style.display = 'none';
+          const topDirectBtn = document.getElementById('header-direct-email-btn');
+          if (topDirectBtn) topDirectBtn.style.display = 'none';
+          if (data && data.error) showToast('Error loading lead: ' + data.error);
+          return;
+        }
+        const lead = data.lead;
+        const touches = Array.isArray(data.touches) ? data.touches : [];
+        const replies = Array.isArray(data.replies) ? data.replies : [];
 
-      document.getElementById('detail-empty').style.display = 'none';
-      document.getElementById('detail-content').style.display = 'block';
+        document.getElementById('detail-empty').style.display = 'none';
+        document.getElementById('detail-content').style.display = 'block';
 
-      document.getElementById('lead-detail-name').innerText = lead.name;
-      const statusDisplay = lead.status === 'AWAITING_APPROVAL' ? 'Draft - Awaiting Approval' : lead.status;
-      document.getElementById('lead-detail-subtitle').innerHTML = `
-        ${lead.role || ''} at <strong>${lead.company}</strong> | Status: <span class="badge badge-${lead.status}">${statusDisplay}</span> | Cadence: <strong>Touch #${lead.current_touch}/4</strong>
-      `;
+        document.getElementById('lead-detail-name').innerText = lead.name || '-';
+        const statusDisplay = lead.status === 'AWAITING_APPROVAL' ? 'Draft - Awaiting Approval' : lead.status;
+        document.getElementById('lead-detail-subtitle').innerHTML = `
+          ${escapeHtml(lead.role || '')} at <strong>${escapeHtml(lead.company || '')}</strong> | Status: <span class="badge badge-${escapeHtml(lead.status)}">${escapeHtml(statusDisplay)}</span> | Cadence: <strong>Touch #${Number(lead.current_touch || 0)}/4</strong>
+        `;
 
-      // Dossier
-      const d = lead.research_dossier || {};
-      const warnArea = document.getElementById('dossier-warning-area');
-      warnArea.innerHTML = '';
-      if (d.search_warning) {
-        warnArea.innerHTML = `<div class="warning-box">Notice: ${d.search_warning}</div>`;
-      }
+        // Dossier
+        const d = lead.research_dossier || {};
+        const warnArea = document.getElementById('dossier-warning-area');
+        warnArea.innerHTML = '';
+        if (d.search_warning) {
+          warnArea.innerHTML = `<div class="warning-box">Notice: ${escapeHtml(d.search_warning)}</div>`;
+        }
 
-      let dHtml = `<p style="margin-bottom:12px;"><strong>Company overview:</strong> <span style="color:var(--text-secondary);">${d.company_overview || 'NOT FOUND'}</span></p>`;
-      
-      const facts = d.facts || [];
-      if (!facts.length || (facts.length === 1 && facts[0].fact === 'NOT FOUND')) {
-        dHtml += `<div style="background:var(--surface-deep); border:1px solid var(--border-hairline); color:var(--text-primary); padding:10px 12px; border-radius:var(--radius-sm); margin:8px 0;"><strong>Research facts:</strong> NOT FOUND (No verified public web context found)</div>`;
-      } else {
-        dHtml += `<h4 style="margin:14px 0 6px; color:var(--text-primary); font-weight:600; font-size:12.5px;">Verified public facts (DuckDuckGo RAG):</h4><ul style="padding-left:18px;">`;
-        facts.forEach(f => {
-          const factText = f.fact || f;
-          const url = f.source_url || '';
-          const title = f.source_title || url;
-          dHtml += `<li style="margin-bottom:6px;">
-            <span>${factText}</span><br>
-            ${url ? `<a href="${url}" target="_blank" class="source-link">Source: ${title}</a>` : ''}
-          </li>`;
-        });
-        dHtml += `</ul>`;
-      }
+        let dHtml = `<p style="margin-bottom:12px;"><strong>Company overview:</strong> <span style="color:var(--text-secondary);">${escapeHtml(d.company_overview || 'NOT FOUND')}</span></p>`;
 
-      if (d.tailored_hooks && d.tailored_hooks.length && d.tailored_hooks[0] !== 'NOT FOUND') {
-        dHtml += `<h4 style="margin:14px 0 4px; color:var(--text-primary); font-weight:600; font-size:12.5px;">Outreach angles:</h4><ul style="padding-left:18px;">`;
-        d.tailored_hooks.forEach(h => dHtml += `<li style="margin-bottom:4px; color:var(--text-secondary);">${h}</li>`);
-        dHtml += `</ul>`;
-      }
+        const facts = d.facts || [];
+        if (!facts.length || (facts.length === 1 && (facts[0].fact === 'NOT FOUND' || facts[0] === 'NOT FOUND'))) {
+          dHtml += `<div style="background:var(--surface-deep); border:1px solid var(--border-hairline); color:var(--text-primary); padding:10px 12px; border-radius:var(--radius-sm); margin:8px 0;"><strong>Research facts:</strong> NOT FOUND (No verified public web context found)</div>`;
+        } else {
+          dHtml += `<h4 style="margin:14px 0 6px; color:var(--text-primary); font-weight:600; font-size:12.5px;">Verified public facts (DuckDuckGo RAG):</h4><ul style="padding-left:18px;">`;
+          facts.forEach(f => {
+            const factText = (typeof f === 'object' && f !== null) ? (f.fact || '') : f;
+            const url = (typeof f === 'object' && f !== null) ? (f.source_url || '') : '';
+            const title = (typeof f === 'object' && f !== null) ? (f.source_title || url) : '';
+            dHtml += `<li style="margin-bottom:6px;">
+              <span>${escapeHtml(factText)}</span><br>
+              ${url ? `<a href="${escapeHtml(url)}" target="_blank" class="source-link">Source: ${escapeHtml(title)}</a>` : ''}
+            </li>`;
+          });
+          dHtml += `</ul>`;
+        }
 
-      document.getElementById('dossier-body').innerHTML = dHtml;
+        if (d.tailored_hooks && d.tailored_hooks.length && d.tailored_hooks[0] !== 'NOT FOUND') {
+          dHtml += `<h4 style="margin:14px 0 4px; color:var(--text-primary); font-weight:600; font-size:12.5px;">Outreach angles:</h4><ul style="padding-left:18px;">`;
+          d.tailored_hooks.forEach(h => dHtml += `<li style="margin-bottom:4px; color:var(--text-secondary);">${escapeHtml(h)}</li>`);
+          dHtml += `</ul>`;
+        }
 
-      // Direct Email & Touches
-      const recipientEmail = lead.email || (lead.name.toLowerCase().replace(/\s+/g, '.') + '@' + lead.company.toLowerCase().replace(/\s+/g, '') + '.com');
-      const safeRecipient = escapeHtml(recipientEmail);
+        document.getElementById('dossier-body').innerHTML = dHtml;
 
-      let tHtml = '';
-      if (!touches.length) {
-        tHtml = '<p style="color:var(--text-muted); font-size:12.5px;">No touches drafted yet.</p>';
-      } else {
-        const latestTouch = touches[touches.length - 1];
-        const leadSub = latestTouch.subject || ('Thought regarding ' + lead.company);
-        const leadBody = latestTouch.content || '';
-        const encTo = encodeURIComponent(recipientEmail);
-        const encSub = encodeURIComponent(leadSub);
-        const encBody = encodeURIComponent(leadBody);
-        const topMailto = `mailto:${encTo}?subject=${encSub}&body=${encBody}`;
+        // Direct Email & Touches
+        const recipientEmail = lead.email || ((lead.name || 'contact').toLowerCase().replace(/[^a-z0-9]+/g, '.') + '@' + (lead.company || 'company').toLowerCase().replace(/[^a-z0-9]+/g, '') + '.com');
+        const safeRecipient = escapeHtml(recipientEmail);
+        currentTouchesById = {};
 
         const topDirectBtn = document.getElementById('header-direct-email-btn');
-        if (topDirectBtn) {
-          topDirectBtn.href = topMailto;
-          topDirectBtn.style.display = 'inline-flex';
-          const topTxt = document.getElementById('header-direct-email-text');
-          if (topTxt) topTxt.innerText = `Direct email to ${safeRecipient}`;
-        }
+        let tHtml = '';
+        if (!touches.length) {
+          if (topDirectBtn) topDirectBtn.style.display = 'none';
+          tHtml = '<p style="color:var(--text-muted); font-size:12.5px;">No touches drafted yet.</p>';
+        } else {
+          const latestTouch = touches[touches.length - 1];
+          const leadSub = latestTouch.subject || ('Thought regarding ' + lead.company);
+          const leadBody = latestTouch.content || '';
+          const encTo = encodeURIComponent(recipientEmail);
+          const encSub = encodeURIComponent(leadSub);
+          const encBody = encodeURIComponent(leadBody);
+          const topMailto = `mailto:${encTo}?subject=${encSub}&body=${encBody}`;
 
-        touches.forEach(t => {
-          const isAwaiting = t.status === 'AWAITING_APPROVAL';
-          const tSub = t.subject || ('Thought regarding ' + lead.company);
-          const tEncSub = encodeURIComponent(tSub);
-          const tEncBody = encodeURIComponent(t.content || '');
-          const tMailto = `mailto:${encTo}?subject=${tEncSub}&body=${tEncBody}`;
-          const tGmail = `https://mail.google.com/mail/?view=cm&fs=1&to=${encTo}&su=${tEncSub}&body=${tEncBody}`;
+          if (topDirectBtn) {
+            topDirectBtn.href = topMailto;
+            topDirectBtn.style.display = 'inline-flex';
+            const topTxt = document.getElementById('header-direct-email-text');
+            if (topTxt) topTxt.innerText = `Direct email to ${recipientEmail}`;
+          }
 
-          tHtml += `
-            <div class="email-preview-card ${isAwaiting ? 'awaiting-card' : ''}">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-                <span style="font-weight:600; color:var(--text-primary); font-size:12.5px; font-family:var(--font-mono);">
-                  Touch #${t.touch_number} [${(t.channel || 'EMAIL').toUpperCase()}]
-                </span>
-                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                  <span class="badge ${isAwaiting ? 'badge-AWAITING_APPROVAL' : 'badge-SENT'}">
-                    ${isAwaiting ? 'Draft - Awaiting Approval' : 'SENT (Simulated)'}
+          touches.forEach(t => {
+            const isAwaiting = t.status === 'AWAITING_APPROVAL';
+            const tSub = t.subject || ('Thought regarding ' + lead.company);
+            const tBody = t.content || '';
+            const tEncSub = encodeURIComponent(tSub);
+            const tEncBody = encodeURIComponent(tBody);
+            const tMailto = `mailto:${encTo}?subject=${tEncSub}&body=${tEncBody}`;
+            const tGmail = `https://mail.google.com/mail/?view=cm&fs=1&to=${encTo}&su=${tEncSub}&body=${tEncBody}`;
+
+            currentTouchesById[t.id] = {
+              id: t.id,
+              leadId: lead.id,
+              to: recipientEmail,
+              subject: tSub,
+              content: tBody
+            };
+
+            tHtml += `
+              <div class="email-preview-card ${isAwaiting ? 'awaiting-card' : ''}">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
+                  <span style="font-weight:600; color:var(--text-primary); font-size:12.5px; font-family:var(--font-mono);">
+                    Touch #${t.touch_number} [${escapeHtml((t.channel || 'EMAIL').toUpperCase())}]
                   </span>
-                  ${isAwaiting ? `<button class="btn-approve" onclick="approveTouch(${t.id}, true, '${encTo}', '${tEncSub}', '${tEncBody}')">Approve and send automatically</button>` : ''}
-                  <a href="${tMailto}" class="btn-primary" style="height:28px; padding:0 10px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;" title="Send direct email to ${safeRecipient}">
-                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
-                    <span>Direct email to ${safeRecipient}</span>
-                  </a>
-                  <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:28px; padding:0 8px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;" title="Open compose in Gmail">
-                    <span>Gmail</span>
-                  </a>
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                    <span class="badge ${isAwaiting ? 'badge-AWAITING_APPROVAL' : 'badge-SENT'}">
+                      ${isAwaiting ? 'Draft - Awaiting Approval' : 'SENT (Simulated)'}
+                    </span>
+                    ${isAwaiting ? `<button class="btn-approve" onclick="approveTouch(${t.id}, false, this)">Approve &amp; Send</button>` : ''}
+                    <a href="${tMailto}" class="btn-primary" style="height:28px; padding:0 10px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;" title="Send direct email to ${safeRecipient}">
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
+                      <span>Direct email to ${safeRecipient}</span>
+                    </a>
+                    <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:28px; padding:0 8px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;" title="Open compose in Gmail">
+                      <span>Gmail</span>
+                    </a>
+                  </div>
+                </div>
+
+                <div class="email-header-table">
+                  ${t.subject ? `<div><strong>Subject:</strong> <span>${escapeHtml(t.subject)}</span></div>` : ''}
+                  <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
+                    <div><strong>To:</strong> ${escapeHtml(lead.name)} &lt;<span style="color:var(--accent); font-weight:500;">${safeRecipient}</span>&gt;</div>
+                    <a href="${tMailto}" class="source-link" style="font-size:11.5px;">✉️ Compose in email app</a>
+                  </div>
+                </div>
+
+                <div class="email-body-text">${escapeHtml(tBody)}</div>
+
+                <div class="evidence-pill-box">
+                  Grounded evidence: <strong>${escapeHtml(t.researched_evidence_used || 'Standard product messaging')}</strong>
+                </div>
+
+                <div style="margin-top:10px; padding:10px 12px; background:var(--surface-raised); border:1px solid var(--border-hairline); border-radius:var(--radius-md); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                  <div style="display:flex; align-items:center; gap:6px; font-size:12px;">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
+                    <span style="color:var(--text-secondary);">Direct dispatch: <strong style="color:var(--text-primary);">${safeRecipient}</strong></span>
+                  </div>
+                  <div style="display:flex; gap:6px; align-items:center;">
+                    <a href="${tMailto}" class="btn-primary" style="height:26px; padding:0 10px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">
+                      <span>Send via Mail app</span>
+                    </a>
+                    <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:26px; padding:0 8px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">
+                      <span>Open Gmail</span>
+                    </a>
+                    <button class="btn-secondary" onclick="copyEmailBody(${t.id})" style="height:26px; padding:0 8px; font-size:11px; cursor:pointer;">
+                      <span>Copy body</span>
+                    </button>
+                  </div>
                 </div>
               </div>
+            `;
+          });
+        }
+        document.getElementById('touches-body').innerHTML = tHtml;
 
-              <div class="email-header-table">
-                ${t.subject ? `<div><strong>Subject:</strong> <span>${t.subject}</span></div>` : ''}
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                  <div><strong>To:</strong> ${lead.name} &lt;<span style="color:var(--accent); font-weight:500;">${safeRecipient}</span>&gt;</div>
-                  <a href="${tMailto}" class="source-link" style="font-size:11.5px;">✉️ Compose in email app</a>
+        // Replies
+        let rHtml = '';
+        if (!replies.length) {
+          rHtml = '<p style="color:var(--text-muted); font-size:12.5px;">No inbound replies received yet.</p>';
+        } else {
+          replies.forEach(r => {
+            rHtml += `
+              <div style="background:var(--surface-deep); border:1px solid var(--border-hairline); border-radius:var(--radius-md); padding:12px; margin-bottom:8px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                  <span style="font-weight:600; color:var(--text-primary); font-size:12.5px;">Reply to touch #${r.in_response_to_touch}</span>
+                  <span class="badge badge-ESCALATED">${escapeHtml(r.classification)} (${Math.round((r.confidence || 0.85)*100)}%)</span>
+                </div>
+                <div style="font-style:italic; margin-bottom:6px; font-size:12.5px; color:var(--text-secondary);">"${escapeHtml(r.reply_text)}"</div>
+                <div style="font-size:11.5px; color:var(--text-muted);">
+                  Intent: <strong>${escapeHtml(r.extracted_intent || 'N/A')}</strong> | Sentiment: <span>${escapeHtml(r.sentiment || 'N/A')}</span>
                 </div>
               </div>
-
-              <div class="email-body-text">${t.content}</div>
-
-              <div class="evidence-pill-box">
-                Grounded evidence: <strong>${t.researched_evidence_used || 'Standard product messaging'}</strong>
-              </div>
-
-              <div style="margin-top:10px; padding:10px 12px; background:var(--surface-raised); border:1px solid var(--border-hairline); border-radius:var(--radius-md); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                <div style="display:flex; align-items:center; gap:6px; font-size:12px;">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
-                  <span style="color:var(--text-secondary);">Direct dispatch: <strong style="color:var(--text-primary);">${safeRecipient}</strong></span>
-                </div>
-                <div style="display:flex; gap:6px; align-items:center;">
-                  <a href="${tMailto}" class="btn-primary" style="height:26px; padding:0 10px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">
-                    <span>Send via Mail app</span>
-                  </a>
-                  <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:26px; padding:0 8px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">
-                    <span>Open Gmail</span>
-                  </a>
-                  <button class="btn-secondary" onclick="copyEmailBody('${tEncBody}')" style="height:26px; padding:0 8px; font-size:11px; cursor:pointer;">
-                    <span>Copy body</span>
-                  </button>
-                </div>
-              </div>
-            </div>
-          `;
-        });
+            `;
+          });
+        }
+        document.getElementById('replies-body').innerHTML = rHtml;
+      } catch (err) {
+        console.error('selectLead error:', err);
+        showToast('Error loading lead details: ' + err.message);
       }
-      document.getElementById('touches-body').innerHTML = tHtml;
-
-      // Replies
-      let rHtml = '';
-      if (!replies.length) {
-        rHtml = '<p style="color:var(--text-muted); font-size:12.5px;">No inbound replies received yet.</p>';
-      } else {
-        replies.forEach(r => {
-          rHtml += `
-            <div style="background:var(--surface-deep); border:1px solid var(--border-hairline); border-radius:var(--radius-md); padding:12px; margin-bottom:8px;">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                <span style="font-weight:600; color:var(--text-primary); font-size:12.5px;">Reply to touch #${r.in_response_to_touch}</span>
-                <span class="badge badge-ESCALATED">${r.classification} (${Math.round((r.confidence || 0.85)*100)}%)</span>
-              </div>
-              <div style="font-style:italic; margin-bottom:6px; font-size:12.5px; color:var(--text-secondary);">"${r.reply_text}"</div>
-              <div style="font-size:11.5px; color:var(--text-muted);">
-                Intent: <strong>${r.extracted_intent || 'N/A'}</strong> | Sentiment: <span>${r.sentiment || 'N/A'}</span>
-              </div>
-            </div>
-          `;
-        });
-      }
-      document.getElementById('replies-body').innerHTML = rHtml;
     }
 
-    async function approveTouch(touchId, autoOpen = false, encTo = '', encSub = '', encBody = '') {
+    async function approveTouch(touchId, autoOpen = false, btnEl = null) {
       SoundFX.playClick();
-      const res = await fetch('/api/approve-touch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ touch_id: touchId })
-      });
-      const data = await res.json();
-      if (data.status === 'ok') {
+      if (btnEl) { btnEl.disabled = true; btnEl.innerText = 'Approving...'; }
+      try {
+        const res = await fetch('/api/approve-touch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ touch_id: touchId })
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== 'ok') {
+          throw new Error(data.error || 'Could not approve touch');
+        }
         SoundFX.playSuccess();
-        const recipient = decodeURIComponent(encTo || '');
-        showToast(recipient ? `Touch approved and dispatched to ${recipient}` : 'Touch approved and sent');
+        const touchInfo = currentTouchesById[touchId] || {};
+        const targetLeadId = (data.touch && data.touch.lead_id) ? data.touch.lead_id : activeLeadId;
+        if (targetLeadId) activeLeadId = targetLeadId;
 
-        if (autoOpen && encTo) {
-          const mailtoUrl = `mailto:${encTo}?subject=${encSub}&body=${encBody}`;
-          window.location.href = mailtoUrl;
+        showToast(touchInfo.to ? `Touch approved and marked sent for ${touchInfo.to}` : 'Touch approved and sent');
+
+        await loadLeads();
+        await loadHomeKpis();
+        if (targetLeadId) {
+          await selectLead(targetLeadId);
         }
 
-        selectLead(activeLeadId);
-        loadLeads();
+        if (autoOpen && touchInfo.to) {
+          const mailtoUrl = `mailto:${encodeURIComponent(touchInfo.to)}?subject=${encodeURIComponent(touchInfo.subject || '')}&body=${encodeURIComponent(touchInfo.content || '')}`;
+          const a = document.createElement('a');
+          a.href = mailtoUrl;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+        }
+      } catch (err) {
+        showToast('Error approving touch: ' + err.message);
+        if (btnEl) { btnEl.disabled = false; btnEl.innerText = 'Approve & Send'; }
       }
     }
 
-    function copyEmailBody(encBody) {
-      const text = decodeURIComponent(encBody || '');
-      navigator.clipboard.writeText(text);
+    function copyEmailBody(touchId) {
+      const info = currentTouchesById[touchId];
+      const text = info ? (info.content || '') : '';
+      if (!text) {
+        showToast('Nothing to copy');
+        return;
+      }
+      copyToClipboard(text);
       showToast('Email body copied to clipboard');
     }
 
@@ -4990,9 +4954,16 @@ HTML_PAGE = """<!DOCTYPE html>
         });
         const data = await res.json();
         thinkingWrap.remove();
+        if (!res.ok || data.status === 'error') {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
 
         if (data.lead_id) {
           activeLeadId = data.lead_id;
+          loadLeads();
+        }
+        if (data.discovery_data && data.discovery_data.company_name) {
+          chatDiscoveryByCompany[data.discovery_data.company_name.toLowerCase()] = data.discovery_data;
         }
 
         SoundFX.playReceive();
@@ -5009,7 +4980,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <span class="message-grounding-tag">DuckDuckGo RAG</span>
               <span style="margin-left:auto;">${new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}</span>
             </div>
-            <div>${data.reply}</div>
+            <div class="agent-reply-body">${data.reply}</div>
             <div class="message-actions-bar">
               <button class="btn-msg-copy" onclick="copyMessageText(this)">
                 <span>Copy</span>
@@ -5020,11 +4991,32 @@ HTML_PAGE = """<!DOCTYPE html>
         chatBox.appendChild(agentWrap);
         chatBox.scrollTop = chatBox.scrollHeight;
       } catch (err) {
-        thinkingWrap.innerHTML = `<span style="color:var(--semantic-negative);">Error: ${err.message}</span>`;
+        thinkingWrap.innerHTML = `<div class="message-bubble message agent"><span style="color:var(--semantic-negative);">Error: ${escapeHtml(err.message)}</span></div>`;
       }
     }
 
-    async function launchProspectFromChat(name, company, role, sourceUrl) {
+    async function launchProspectFromChat(btnOrName, companyArg, roleArg, sourceUrlArg) {
+      let name, company, role, sourceUrl, btnEl = null;
+      if (btnOrName && typeof btnOrName === 'object' && btnOrName.getAttribute) {
+        btnEl = btnOrName;
+        try {
+          const payload = JSON.parse(btnEl.getAttribute('data-prospect') || '{}');
+          name = payload.name || '';
+          company = payload.company || '';
+          role = payload.designation || payload.role || '';
+          sourceUrl = payload.source_url || '';
+        } catch (e) {
+          return;
+        }
+      } else {
+        name = btnOrName;
+        company = companyArg;
+        role = roleArg;
+        sourceUrl = sourceUrlArg;
+      }
+      if (!name || !company) return;
+      if (btnEl) { btnEl.disabled = true; btnEl.innerText = 'Researching...'; }
+
       SoundFX.playSend();
       const chatBox = document.getElementById('chat-messages');
       const notifyWrap = document.createElement('div');
@@ -5034,7 +5026,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
         </div>
         <div class="message-bubble message agent">
-          <strong>Initiating research for ${name} (${role}) at ${company}...</strong><br>
+          <strong>Initiating research for ${escapeHtml(name)} (${escapeHtml(role)}) at ${escapeHtml(company)}...</strong><br>
           DuckDuckGo search and RAG scoring in progress. Touch #1 will be held in <em>Draft - Awaiting Approval</em>.
         </div>
       `;
@@ -5042,15 +5034,25 @@ HTML_PAGE = """<!DOCTYPE html>
       chatBox.scrollTop = chatBox.scrollHeight;
 
       try {
+        const cachedContext = chatDiscoveryByCompany[company.toLowerCase()] || null;
         const res = await fetch('/api/launch-prospect', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, company, designation: role, source_url: sourceUrl })
+          body: JSON.stringify({
+            name,
+            company,
+            designation: role,
+            source_url: sourceUrl,
+            context_dossier: cachedContext
+          })
         });
         const data = await res.json();
+        if (!res.ok || data.status === 'error' || !data.lead_id) {
+          throw new Error(data.error || 'Could not initiate prospect research');
+        }
         activeLeadId = data.lead_id;
         SoundFX.playSuccess();
-        const pEmail = name.toLowerCase().replace(/\s+/g, '.') + '@' + company.toLowerCase().replace(/\s+/g, '') + '.com';
+        const pEmail = name.toLowerCase().replace(/[^a-z0-9]+/g, '.') + '@' + company.toLowerCase().replace(/[^a-z0-9]+/g, '') + '.com';
         const encToChat = encodeURIComponent(pEmail);
         const encSubChat = encodeURIComponent(data.first_touch.subject || ('Thought regarding ' + company));
         const encBodyChat = encodeURIComponent(data.first_touch.content || '');
@@ -5058,38 +5060,47 @@ HTML_PAGE = """<!DOCTYPE html>
         const gmailChat = `https://mail.google.com/mail/?view=cm&fs=1&to=${encToChat}&su=${encSubChat}&body=${encBodyChat}`;
 
         notifyWrap.querySelector('.message-bubble').innerHTML = `
-          <strong>Outreach initiated for ${name} at ${company} (Lead #${data.lead_id})</strong><br><br>
+          <strong>Outreach initiated for ${escapeHtml(name)} at ${escapeHtml(company)} (Lead #${Number(data.lead_id)})</strong><br><br>
           <strong>Touch #1 Drafted (Status: Draft - Awaiting Approval):</strong><br>
-          <em>To:</em> <strong style="color:var(--text-primary);">${pEmail}</strong><br>
-          <em>Subject:</em> ${data.first_touch.subject}<br>
-          <pre style="background:var(--surface-deep); border:1px solid var(--border-hairline); color:var(--text-primary); padding:12px; border-radius:6px; margin:8px 0; white-space:pre-wrap;">${data.first_touch.content}</pre>
-          <small style="color:var(--text-muted);">Source evidence: ${data.first_touch.researched_evidence_used || sourceUrl}</small><br><br>
+          <em>To:</em> <strong style="color:var(--text-primary);">${escapeHtml(pEmail)}</strong><br>
+          <em>Subject:</em> ${escapeHtml(data.first_touch.subject || '')}<br>
+          <pre style="background:var(--surface-deep); border:1px solid var(--border-hairline); color:var(--text-primary); padding:12px; border-radius:6px; margin:8px 0; white-space:pre-wrap;">${escapeHtml(data.first_touch.content || '')}</pre>
+          <small style="color:var(--text-muted);">Source evidence: ${escapeHtml(data.first_touch.researched_evidence_used || sourceUrl)}</small><br><br>
           <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
-            <a href="${mailtoChat}" class="btn-primary" style="font-size:12px; height:28px; padding:0 12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;">✉️ Direct email to ${pEmail}</a>
+            <a href="${mailtoChat}" class="btn-primary" style="font-size:12px; height:28px; padding:0 12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;">✉️ Direct email to ${escapeHtml(pEmail)}</a>
             <a href="${gmailChat}" target="_blank" class="btn-secondary" style="font-size:12px; height:28px; padding:0 10px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">Open Gmail</a>
-            <button onclick="selectLead(${data.lead_id});" class="btn-secondary" style="font-size:12px; height:28px; padding:0 10px; cursor:pointer;">Review in sequence viewer</button>
+            <button onclick="selectLead(${Number(data.lead_id)});" class="btn-secondary" style="font-size:12px; height:28px; padding:0 10px; cursor:pointer;">Review in sequence viewer</button>
           </div>
         `;
+        if (btnEl) btnEl.innerText = `✓ Lead #${data.lead_id} Drafted`;
         chatBox.scrollTop = chatBox.scrollHeight;
-        loadLeads();
+        await loadLeads();
       } catch (err) {
-        notifyWrap.querySelector('.message-bubble').innerHTML = `<span style="color:var(--semantic-negative);">Error: ${err.message}</span>`;
+        notifyWrap.querySelector('.message-bubble').innerHTML = `<span style="color:var(--semantic-negative);">Error: ${escapeHtml(err.message)}</span>`;
+        if (btnEl) { btnEl.disabled = false; btnEl.innerText = `⚡ Research ${name}`; }
       }
     }
 
     function copyMessageText(btn) {
       const bubble = btn.closest('.message-bubble');
       if (!bubble) return;
-      const text = bubble.innerText.replace('Copy', '').trim();
-      navigator.clipboard.writeText(text);
-      btn.innerText = 'Copied';
+      const bodyNode = bubble.querySelector('.agent-reply-body');
+      const text = bodyNode ? bodyNode.innerText.trim() : bubble.innerText.replace('Copy', '').trim();
+      copyToClipboard(text);
+      const span = btn.querySelector('span') || btn;
+      span.innerText = 'Copied';
       showToast('Copied to clipboard');
-      setTimeout(() => { btn.innerText = 'Copy'; }, 1800);
+      setTimeout(() => { span.innerText = 'Copy'; }, 1800);
     }
 
     function openAddLeadModal() {
       SoundFX.playClick();
+      document.getElementById('lead-name').value = '';
+      document.getElementById('lead-company').value = '';
+      document.getElementById('lead-role').value = '';
+      document.getElementById('lead-industry').value = '';
       document.getElementById('add-lead-modal').classList.add('open');
+      setTimeout(() => document.getElementById('lead-name').focus(), 40);
     }
     function closeAddLeadModal() {
       document.getElementById('add-lead-modal').classList.remove('open');
@@ -5100,7 +5111,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const company = document.getElementById('lead-company').value.trim();
       const role = document.getElementById('lead-role').value.trim();
       const industry = document.getElementById('lead-industry').value.trim();
-      if (!name || !company) { alert('Name and Company are required.'); return; }
+      if (!name || !company) { showToast('Name and Company are required'); return; }
 
       closeAddLeadModal();
       switchTab('chat');
@@ -5114,38 +5125,41 @@ HTML_PAGE = """<!DOCTYPE html>
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
         </div>
         <div class="message-bubble message agent">
-          <strong>Researching ${name} at ${company}...</strong><br>
+          <strong>Researching ${escapeHtml(name)} at ${escapeHtml(company)}...</strong><br>
           DuckDuckGo search and RAG scoring in progress. Touch #1 will be held in <em>Draft - Awaiting Approval</em>.
         </div>
       `;
       chatBox.appendChild(notifyWrap);
       chatBox.scrollTop = chatBox.scrollHeight;
 
-      const res = await fetch('/api/leads', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, company, role, industry })
-      });
-      const data = await res.json();
-      SoundFX.playSuccess();
+      try {
+        const res = await fetch('/api/leads', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, company, role, industry })
+        });
+        const data = await res.json();
+        if (!res.ok || data.status === 'error' || !data.lead_id) {
+          throw new Error(data.error || 'Could not create lead');
+        }
+        activeLeadId = data.lead_id;
+        SoundFX.playSuccess();
 
-      const finishWrap = document.createElement('div');
-      finishWrap.className = 'message-wrapper agent-wrap';
-      finishWrap.innerHTML = `
-        <div class="msg-avatar">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-        </div>
-        <div class="message-bubble message agent">
-          <strong>Lead #${data.lead_id} (${name}) ready</strong><br><br>
+        notifyWrap.querySelector('.message-bubble').innerHTML = `
+          <strong>Lead #${Number(data.lead_id)} (${escapeHtml(name)}) ready</strong><br><br>
           <strong>Touch #1 Drafted (Status: Draft - Awaiting Approval):</strong><br>
-          <em>Subject:</em> ${data.first_touch.subject || 'Direct note'}<br>
-          <pre style="background:var(--surface-deep); border:1px solid var(--border-hairline); padding:12px; border-radius:6px; margin:8px 0; white-space:pre-wrap;">${data.first_touch.content}</pre>
-          <button class="btn-approve" onclick="approveTouch(${data.first_touch.touch_id}); this.disabled=true; this.innerText='Approved';">Approve and send (simulated)</button>
-        </div>
-      `;
-      chatBox.appendChild(finishWrap);
-      chatBox.scrollTop = chatBox.scrollHeight;
-      loadLeads();
+          <em>Subject:</em> ${escapeHtml(data.first_touch.subject || 'Direct note')}<br>
+          <pre style="background:var(--surface-deep); border:1px solid var(--border-hairline); padding:12px; border-radius:6px; margin:8px 0; white-space:pre-wrap;">${escapeHtml(data.first_touch.content || '')}</pre>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn-approve" onclick="approveTouch(${Number(data.first_touch.touch_id)}, false, this)">Approve &amp; Send</button>
+            <button class="btn-secondary" onclick="selectLead(${Number(data.lead_id)})" style="height:32px; font-size:12px;">Review in sequence viewer</button>
+          </div>
+        `;
+        chatBox.scrollTop = chatBox.scrollHeight;
+        await loadLeads();
+      } catch (err) {
+        notifyWrap.querySelector('.message-bubble').innerHTML = `<span style="color:var(--semantic-negative);">Error adding lead: ${escapeHtml(err.message)}</span>`;
+      }
     }
 
     function openSimulateReplyModal() {
@@ -5162,20 +5176,27 @@ HTML_PAGE = """<!DOCTYPE html>
     }
     async function submitSimulateReply() {
       const text = document.getElementById('simulate-custom-reply').value.trim();
-      if (!text) { alert('Please enter or select a reply text.'); return; }
+      if (!text) { showToast('Please enter or select a reply text'); return; }
       closeSimulateReplyModal();
       SoundFX.playSend();
 
-      const res = await fetch('/api/reply', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lead_id: activeLeadId, reply_text: text })
-      });
-      const data = await res.json();
-      SoundFX.playSuccess();
-      showToast(`Decision: ${data.decision.decision} (Status: ${data.decision.status})`);
-      selectLead(activeLeadId);
-      loadLeads();
+      try {
+        const res = await fetch('/api/reply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lead_id: activeLeadId, reply_text: text })
+        });
+        const data = await res.json();
+        if (!res.ok || data.status === 'error') {
+          throw new Error(data.error || 'Failed to classify reply');
+        }
+        SoundFX.playSuccess();
+        showToast(`Decision: ${data.decision.decision} (Status: ${data.decision.status})`);
+        await loadLeads();
+        await selectLead(activeLeadId);
+      } catch (err) {
+        showToast('Error processing reply: ' + err.message);
+      }
     }
 
     function openSimulateAdvanceModal() {
@@ -5189,26 +5210,42 @@ HTML_PAGE = """<!DOCTYPE html>
     async function confirmCadenceAdvance() {
       closeSimulateAdvanceModal();
       SoundFX.playSend();
-      const res = await fetch('/api/advance', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ lead_id: activeLeadId })
-      });
-      const data = await res.json();
-      SoundFX.playSuccess();
-      showToast(`Cadence advanced: ${data.decision.decision}`);
-      selectLead(activeLeadId);
-      loadLeads();
+      try {
+        const res = await fetch('/api/advance', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lead_id: activeLeadId })
+        });
+        const data = await res.json();
+        if (!res.ok || data.status === 'error') {
+          throw new Error(data.error || 'Failed to advance cadence');
+        }
+        SoundFX.playSuccess();
+        if (data.decision && data.decision.decision === 'TOUCH_PENDING_APPROVAL') {
+          showToast('Approve pending draft touch before advancing cadence');
+        } else if (data.decision && data.decision.decision === 'SEQUENCE_CLOSED') {
+          showToast(`Sequence already ${data.decision.status}`);
+        } else {
+          showToast(`Cadence advanced: ${data.decision.decision}`);
+        }
+        await loadLeads();
+        await selectLead(activeLeadId);
+      } catch (err) {
+        showToast('Error advancing cadence: ' + err.message);
+      }
     }
 
     // Spotlight Command Palette
     const SPOTLIGHT_COMMANDS = [
+      { label: 'Overview', badge: 'Tab', action: () => switchTab('home') },
       { label: 'Chat', badge: 'Tab', action: () => switchTab('chat') },
       { label: 'Company discovery', badge: 'Tab', action: () => switchTab('discovery') },
       { label: 'Leads and pipeline', badge: 'Tab', action: () => switchTab('leads') },
       { label: 'RAG sequence', badge: 'Tab', action: () => switchTab('detail') },
+      { label: 'Email analytics', badge: 'Tab', action: () => switchTab('analytics') },
       { label: 'Product settings', badge: 'Tab', action: () => switchTab('settings') },
       { label: 'Decision logs', badge: 'Tab', action: () => switchTab('logs') },
+      { label: 'Find matching companies', badge: 'Feature Fit', action: () => triggerMarketMatch() },
       { label: 'Research NVIDIA', badge: 'Discovery', action: () => { switchTab('discovery'); setDiscoveryInput('NVIDIA'); } },
       { label: 'Research Google', badge: 'Discovery', action: () => { switchTab('discovery'); setDiscoveryInput('Google'); } },
       { label: 'Research Microsoft', badge: 'Discovery', action: () => { switchTab('discovery'); setDiscoveryInput('Microsoft'); } },
@@ -5242,7 +5279,11 @@ HTML_PAGE = """<!DOCTYPE html>
       filtered.forEach((c, idx) => {
         const item = document.createElement('div');
         item.className = 'spotlight-item' + (idx === 0 ? ' highlighted' : '');
-        item.innerHTML = `<span>${c.label}</span><span class="spotlight-badge">${c.badge}</span>`;
+        item.innerHTML = `<span>${escapeHtml(c.label)}</span><span class="spotlight-badge">${escapeHtml(c.badge)}</span>`;
+        item.onmouseenter = () => {
+          list.querySelectorAll('.spotlight-item').forEach(el => el.classList.remove('highlighted'));
+          item.classList.add('highlighted');
+        };
         item.onclick = () => {
           closeSpotlightModal();
           c.action();
@@ -5252,23 +5293,35 @@ HTML_PAGE = """<!DOCTYPE html>
     }
 
     function handleSpotlightKey(e) {
-      if (e.key === 'Escape') closeSpotlightModal();
-      if (e.key === 'Enter') {
+      const items = Array.from(document.querySelectorAll('#spotlight-list .spotlight-item'));
+      let idx = items.findIndex(el => el.classList.contains('highlighted'));
+      if (e.key === 'Escape') { closeSpotlightModal(); return; }
+      if (e.key === 'ArrowDown' && items.length) {
+        e.preventDefault();
+        if (idx >= 0) items[idx].classList.remove('highlighted');
+        items[(idx + 1) % items.length].classList.add('highlighted');
+      } else if (e.key === 'ArrowUp' && items.length) {
+        e.preventDefault();
+        if (idx >= 0) items[idx].classList.remove('highlighted');
+        items[(idx - 1 + items.length) % items.length].classList.add('highlighted');
+      } else if (e.key === 'Enter') {
         const highlighted = document.querySelector('.spotlight-item.highlighted');
         if (highlighted) highlighted.click();
       }
     }
 
     window.addEventListener('keydown', (e) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         openSpotlightModal();
+      } else if (e.key === 'Escape') {
+        closeSpotlightModal();
+        closeAddLeadModal();
+        closeSimulateReplyModal();
+        closeSimulateAdvanceModal();
+        closeDemoDropdown();
       }
     });
-
-    function escapeHtml(str) {
-      return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-    }
 
     // Initialize
     SoundFX.updateUI();
@@ -5296,51 +5349,114 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(HTML_PAGE.encode("utf-8"))
             return
 
-        elif path == "/api/status":
-            is_connected = ollama.is_connected()
-            data = {
-                "ollama_connected": is_connected,
-                "ollama_model": ollama.model,
-                "ollama_base_url": ollama.base_url
-            }
-            self.send_json(data)
-            return
+        try:
+            if path == "/api/status":
+                info = ollama.get_provider_info()
+                data = {
+                    "ollama_connected": info["connected"],
+                    "provider": info["provider"],
+                    "ollama_model": info["model"],
+                    "ollama_base_url": ollama.base_url
+                }
+                self.send_json(data)
+                return
 
-        elif path == "/api/settings":
-            settings = db.get_product_settings()
-            self.send_json(settings)
-            return
+            elif path == "/api/settings":
+                settings = db.get_product_settings()
+                nv_key = settings.pop("nvidia_api_key", "")
+                gm_key = settings.pop("gemini_api_key", "")
+                settings["has_nvidia_key"] = bool(nv_key or ollama.nvidia_api_key)
+                settings["has_gemini_key"] = bool(gm_key or ollama.gemini_api_key)
+                raw_feats = settings.get("product_features")
+                if isinstance(raw_feats, str):
+                    try:
+                        settings["product_features"] = json.loads(raw_feats)
+                    except Exception:
+                        settings["product_features"] = []
+                self.send_json(settings)
+                return
 
-        elif path == "/api/leads":
-            leads = db.list_leads()
-            self.send_json(leads)
-            return
+            elif path == "/api/leads":
+                leads = db.list_leads()
+                self.send_json(leads)
+                return
 
-        elif path == "/api/lead":
-            query = urllib.parse.parse_qs(parsed.query)
-            lead_id = int(query.get("id", ["0"])[0])
-            lead = db.get_lead(lead_id)
-            touches = db.get_touches_for_lead(lead_id)
-            replies = db.get_replies_for_lead(lead_id)
-            self.send_json({"lead": lead, "touches": touches, "replies": replies})
-            return
+            elif path == "/api/lead":
+                query = urllib.parse.parse_qs(parsed.query)
+                raw_id = query.get("id", ["0"])[0]
+                if not str(raw_id).isdigit():
+                    self.send_json({"status": "error", "error": "Invalid lead id"}, status=400)
+                    return
+                lead_id = int(raw_id)
+                lead = db.get_lead(lead_id)
+                touches = db.get_touches_for_lead(lead_id)
+                replies = db.get_replies_for_lead(lead_id)
+                self.send_json({"lead": lead, "touches": touches, "replies": replies})
+                return
 
-        elif path == "/api/logs":
-            logs = db.get_decision_logs()
-            self.send_json(logs)
-            return
+            elif path == "/api/logs":
+                logs = db.get_decision_logs()
+                self.send_json(logs)
+                return
 
-        elif path == "/api/kpis":
-            leads = db.list_leads()
-            count = len(leads) if isinstance(leads, list) else 0
-            kpi_data = {
-                "total_sequences": 1280 + (count * 14) if count > 0 else 1420,
-                "open_rate": "64.8%",
-                "reply_rate": "28.4%",
-                "pipeline_rev": f"${(412.5 + count * 3.2):.1f}k",
-                "lead_count": count
-            }
-            self.send_json(kpi_data)
+            elif path == "/api/kpis":
+                leads = db.list_leads()
+                count = len(leads) if isinstance(leads, list) else 0
+                all_touches = []
+                all_replies = []
+                stream_rows = []
+                for l in leads:
+                    l_touches = db.get_touches_for_lead(l["id"])
+                    l_replies = db.get_replies_for_lead(l["id"])
+                    all_touches.extend(l_touches)
+                    all_replies.extend(l_replies)
+                    if len(stream_rows) < 12:
+                        dossier = l.get("research_dossier") or {}
+                        ff = dossier.get("feature_fit") if isinstance(dossier, dict) else {}
+                        ff = ff if isinstance(ff, dict) else {}
+                        feature_name = ff.get("feature") or ff.get("name") or "DuckDuckGo RAG Recon"
+                        fit_pct = f"{ff.get('fit_score', 90)}%"
+                        latest_touch = l_touches[-1] if l_touches else None
+                        touch_status = latest_touch.get("status", "NONE") if latest_touch else "NONE"
+                        latest_reply = l_replies[-1] if l_replies else None
+                        reply_class = latest_reply.get("classification", "") if latest_reply else ""
+                        stream_rows.append({
+                            "lead_id": l["id"],
+                            "name": l.get("name", ""),
+                            "role": l.get("role", ""),
+                            "company": l.get("company", ""),
+                            "feature": feature_name,
+                            "fit": fit_pct,
+                            "cadence": f"Touch #{max(l.get('current_touch', 0), len(l_touches))} / 4",
+                            "touch_status": touch_status,
+                            "lead_status": l.get("status", "NEW"),
+                            "reply_status": reply_class or ("PENDING_REPLY" if touch_status == "SENT" else "DRAFT_HOLD")
+                        })
+
+                sent_touches = [t for t in all_touches if t.get("status") == "SENT"]
+                awaiting_touches = [t for t in all_touches if t.get("status") == "AWAITING_APPROVAL"]
+                escalated_leads = [l for l in leads if l.get("status") in ["ESCALATED", "WON"]]
+                sent_count = len(sent_touches)
+                reply_count = len(all_replies)
+                reply_rate = f"{round((reply_count / sent_count) * 100, 1)}%" if sent_count > 0 else "0.0%"
+                conversion_rate = f"{round((len(escalated_leads) / count) * 100, 1)}%" if count > 0 else "0.0%"
+
+                kpi_data = {
+                    "total_leads": count,
+                    "total_touches": len(all_touches),
+                    "sent_count": sent_count,
+                    "awaiting_count": len(awaiting_touches),
+                    "reply_count": reply_count,
+                    "escalated_count": len(escalated_leads),
+                    "reply_rate": reply_rate,
+                    "conversion_rate": conversion_rate,
+                    "stream_rows": stream_rows,
+                    "lead_count": count
+                }
+                self.send_json(kpi_data)
+                return
+        except Exception as e:
+            self.send_json({"status": "error", "error": str(e)}, status=500)
             return
 
         self.send_error(404)
@@ -5355,223 +5471,263 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
         except Exception:
             payload = {}
 
-        if path == "/api/settings":
-            db.save_product_settings(payload)
-            self.send_json({"status": "ok"})
-            return
-
-        elif path == "/api/match-product":
-            category = payload.get("category", "all")
-            custom_company = payload.get("custom_company", "").strip()
-            matched = orchestrator.match_companies_for_product(
-                category=category,
-                custom_companies=[custom_company] if custom_company else None
-            )
-            self.send_json({"status": "ok", "matches": matched})
-            return
-
-        elif path == "/api/discover":
-            company = payload.get("company", "").strip()
-            mode = payload.get("mode", "live")
-            discovery_res = orchestrator.discover_company(company, mode=mode)
-            self.send_json(discovery_res)
-            return
-
-        elif path == "/api/launch-prospect":
-            company = payload.get("company", "")
-            name = payload.get("name", "")
-            designation = payload.get("designation", "")
-            context = payload.get("context_dossier")
-            result = orchestrator.select_and_launch_prospect(
-                company=company,
-                prospect_name=name,
-                designation=designation,
-                context_dossier=context
-            )
-            self.send_json(result)
-            return
-
-        elif path == "/api/demo-lead":
-            demo_type = payload.get("type", "founder")
-            res = orchestrator.load_demo_lead(demo_type)
-            self.send_json(res)
-            return
-
-        elif path == "/api/approve-touch":
-            touch_id = int(payload.get("touch_id", 0))
-            orchestrator.approve_and_send(touch_id)
-            self.send_json({"status": "ok"})
-            return
-
-        elif path == "/api/leads":
-            name = payload.get("name", "")
-            company = payload.get("company", "")
-            role = payload.get("role", "")
-            industry = payload.get("industry", "")
-            email = payload.get("email", f"{name.lower().replace(' ', '.')}@{company.lower().replace(' ', '')}.com")
-
-            result = orchestrator.onboard_and_launch_lead(
-                name=name,
-                company=company,
-                role=role,
-                email=email,
-                industry=industry
-            )
-            self.send_json(result)
-            return
-
-        elif path == "/api/reply":
-            lead_id = int(payload.get("lead_id", 0))
-            reply_text = payload.get("reply_text", "")
-            result = orchestrator.handle_inbound_reply(lead_id, reply_text)
-            self.send_json(result)
-            return
-
-        elif path == "/api/advance":
-            lead_id = int(payload.get("lead_id", 0))
-            result = orchestrator.advance_cadence_no_reply(lead_id)
-            self.send_json(result)
-            return
-
-        elif path == "/api/chat":
-            msg = payload.get("message", "").strip()
-            parsed = parse_user_command(msg)
-
-            # Command 1: Specific named lead: "Research [Name] at [Company], [Role]"
-            if parsed["type"] == "named_lead":
-                p_name = parsed["name"]
-                p_comp = parsed["company"]
-                p_role = parsed["role"]
-                res = orchestrator.onboard_and_launch_lead(
-                    name=p_name,
-                    company=p_comp,
-                    role=p_role,
-                    industry="Technology"
+        try:
+            if path == "/api/settings":
+                db.save_product_settings(payload)
+                ollama.configure_keys(
+                    nvidia_api_key=payload.get("nvidia_api_key") if payload.get("nvidia_api_key") else None,
+                    gemini_api_key=payload.get("gemini_api_key") if payload.get("gemini_api_key") else None
                 )
-                p_email = f"{p_name.lower().replace(' ', '.')}@{p_comp.lower().replace(' ', '')}.com"
-                mailto_chat = f"mailto:{p_email}?subject={urllib.parse.quote(res['first_touch'].get('subject', ''))}&body={urllib.parse.quote(res['first_touch'].get('content', ''))}"
-                gmail_chat = f"https://mail.google.com/mail/?view=cm&fs=1&to={p_email}&su={urllib.parse.quote(res['first_touch'].get('subject', ''))}&body={urllib.parse.quote(res['first_touch'].get('content', ''))}"
-
-                reply_text = (
-                    f"✅ <strong>Researched {p_name} at {p_comp} (Lead #{res['lead_id']})</strong><br><br>"
-                    f"<strong>Touch #1 Drafted (Status: Draft - Awaiting Approval):</strong><br>"
-                    f"<em>To:</em> <span style='color:var(--accent); font-weight:500;'>{p_email}</span><br>"
-                    f"<em>Subject:</em> {res['first_touch'].get('subject')}<br>"
-                    f"<pre style='background:#f5f0e0; border:1px solid #e5e5e5; color:#0a0a0a; padding:12px; border-radius:12px; margin:8px 0; white-space:pre-wrap;'>{res['first_touch'].get('content')}</pre>"
-                    f"<small style='color:var(--text-muted);'>Evidence: {res['first_touch'].get('researched_evidence_used')}</small><br><br>"
-                    f"<div style='display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;'>"
-                    f"<a href='{mailto_chat}' class='btn-primary' style='font-size:12px; height:28px; padding:0 12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;'>✉️ Direct email to {p_email}</a>"
-                    f"<a href='{gmail_chat}' target='_blank' class='btn-secondary' style='font-size:12px; height:28px; padding:0 10px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;'>Open Gmail</a>"
-                    f"<button onclick=\"selectLead({res['lead_id']})\" class='btn-secondary' style='font-size:12px; height:28px; padding:0 12px; cursor:pointer;'>👉 Review in 'RAG Dossier & Sequence' Tab</button>"
-                    f"</div>"
-                    f"👉 <em>Go to 'RAG Dossier & Sequence' tab to review and click 'Approve & Send'.</em>"
-                )
-                self.send_json({"reply": reply_text, "lead_id": res["lead_id"]})
+                self.send_json({"status": "ok"})
                 return
 
-            # Command 2: Company-only search: "Research [Company]" (e.g. "Research NVIDIA", "Research Google")
-            elif parsed["type"] == "company_discovery":
-                company_target = parsed["company"]
-                mode = parsed.get("mode", "live")
-                disc = orchestrator.discover_company(company_target, mode=mode)
+            elif path == "/api/match-product":
+                category = payload.get("category", "all")
+                custom_company = payload.get("custom_company", "").strip()
+                matched = orchestrator.match_companies_for_product(
+                    category=category,
+                    custom_companies=[custom_company] if custom_company else None
+                )
+                res_obj: Dict[str, Any] = {"status": "ok", "matches": matched}
+                if not matched:
+                    res_obj["warning"] = (
+                        "Could not verify live matching buyer companies for your current product entry. "
+                        "Ensure internet access is available or add an NVIDIA NIM / Gemini API key in Product Settings for rapid market synthesis."
+                    )
+                self.send_json(res_obj)
+                return
 
-                # Company discovery response
-                if disc.get("status") == "SEARCH_FAILED":
+            elif path == "/api/discover":
+                company = payload.get("company", "").strip()
+                if not company:
+                    self.send_json({"status": "error", "error": "Company name is required"}, status=400)
+                    return
+                mode = payload.get("mode", "live")
+                discovery_res = orchestrator.discover_company(company, mode=mode)
+                self.send_json(discovery_res)
+                return
+
+            elif path == "/api/launch-prospect":
+                company = payload.get("company", "").strip()
+                name = payload.get("name", "").strip()
+                designation = payload.get("designation", "").strip()
+                if not company or not name:
+                    self.send_json({"status": "error", "error": "Company and name are required"}, status=400)
+                    return
+                context = payload.get("context_dossier")
+                result = orchestrator.select_and_launch_prospect(
+                    company=company,
+                    prospect_name=name,
+                    designation=designation,
+                    context_dossier=context
+                )
+                self.send_json(result)
+                return
+
+            elif path == "/api/demo-lead":
+                demo_type = payload.get("type", "founder")
+                res = orchestrator.load_demo_lead(demo_type)
+                self.send_json(res)
+                return
+
+            elif path == "/api/approve-touch":
+                touch_id = int(payload.get("touch_id", 0))
+                if touch_id <= 0:
+                    self.send_json({"status": "error", "error": "Invalid touch_id"}, status=400)
+                    return
+                approved_touch = orchestrator.approve_and_send(touch_id)
+                self.send_json({"status": "ok", "touch": approved_touch})
+                return
+
+            elif path == "/api/leads":
+                name = payload.get("name", "").strip()
+                company = payload.get("company", "").strip()
+                role = payload.get("role", "").strip()
+                industry = payload.get("industry", "").strip()
+                if not name or not company:
+                    self.send_json({"status": "error", "error": "Name and company are required"}, status=400)
+                    return
+                email = payload.get("email") or f"{name.lower().replace(' ', '.')}@{company.lower().replace(' ', '')}.com"
+
+                result = orchestrator.onboard_and_launch_lead(
+                    name=name,
+                    company=company,
+                    role=role,
+                    email=email,
+                    industry=industry
+                )
+                self.send_json(result)
+                return
+
+            elif path == "/api/reply":
+                lead_id = int(payload.get("lead_id", 0))
+                reply_text = payload.get("reply_text", "").strip()
+                if lead_id <= 0 or not reply_text:
+                    self.send_json({"status": "error", "error": "Valid lead_id and reply_text are required"}, status=400)
+                    return
+                result = orchestrator.handle_inbound_reply(lead_id, reply_text)
+                self.send_json(result)
+                return
+
+            elif path == "/api/advance":
+                lead_id = int(payload.get("lead_id", 0))
+                if lead_id <= 0:
+                    self.send_json({"status": "error", "error": "Valid lead_id is required"}, status=400)
+                    return
+                result = orchestrator.advance_cadence_no_reply(lead_id)
+                self.send_json(result)
+                return
+
+            elif path == "/api/chat":
+                msg = payload.get("message", "").strip()
+                parsed = parse_user_command(msg)
+
+                # Command 1: Specific named lead: "Research [Name] at [Company], [Role]"
+                if parsed["type"] == "named_lead":
+                    p_name = parsed["name"]
+                    p_comp = parsed["company"]
+                    p_role = parsed["role"]
+                    res = orchestrator.onboard_and_launch_lead(
+                        name=p_name,
+                        company=p_comp,
+                        role=p_role,
+                        industry="Technology"
+                    )
+                    p_email = f"{p_name.lower().replace(' ', '.')}@{p_comp.lower().replace(' ', '')}.com"
+                    t_subj = res['first_touch'].get('subject', '')
+                    t_body = res['first_touch'].get('content', '')
+                    t_evid = res['first_touch'].get('researched_evidence_used', '')
+                    mailto_chat = f"mailto:{p_email}?subject={urllib.parse.quote(t_subj)}&body={urllib.parse.quote(t_body)}"
+                    gmail_chat = f"https://mail.google.com/mail/?view=cm&fs=1&to={p_email}&su={urllib.parse.quote(t_subj)}&body={urllib.parse.quote(t_body)}"
+
                     reply_text = (
-                        f"🏢 <strong>Company Discovery: {company_target}</strong><br><br>"
-                        f"<div style='background:#f5f0e0; border:1px solid #e5e5e5; color:#0a0a0a; padding:16px; border-radius:16px; margin:8px 0;'>"
-                        f"<strong>Search Status: Connection Timed Out</strong><br>"
-                        f"{disc.get('search_error') or 'DuckDuckGo search connection timed out.'}<br><br>"
-                        f"<div style='background:#ffffff; border:1px solid #e5e5e5; padding:10px; border-radius:12px; font-size:12px; color:var(--text-secondary);'>"
-                        f"🛡️ <strong>Anti-Hallucination Policy:</strong> Zero artificial or unverified employee names were generated."
+                        f"✅ <strong>Researched {html.escape(p_name)} at {html.escape(p_comp)} (Lead #{res['lead_id']})</strong><br><br>"
+                        f"<strong>Touch #1 Drafted (Status: Draft - Awaiting Approval):</strong><br>"
+                        f"<em>To:</em> <span style='color:var(--accent); font-weight:500;'>{html.escape(p_email)}</span><br>"
+                        f"<em>Subject:</em> {html.escape(t_subj)}<br>"
+                        f"<pre style='background:#f5f0e0; border:1px solid #e5e5e5; color:#0a0a0a; padding:12px; border-radius:12px; margin:8px 0; white-space:pre-wrap;'>{html.escape(t_body)}</pre>"
+                        f"<small style='color:var(--text-muted);'>Evidence: {html.escape(t_evid)}</small><br><br>"
+                        f"<div style='display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;'>"
+                        f"<a href='{html.escape(mailto_chat, quote=True)}' class='btn-primary' style='font-size:12px; height:28px; padding:0 12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;'>✉️ Direct email to {html.escape(p_email)}</a>"
+                        f"<a href='{html.escape(gmail_chat, quote=True)}' target='_blank' class='btn-secondary' style='font-size:12px; height:28px; padding:0 10px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;'>Open Gmail</a>"
+                        f"<button onclick=\"selectLead({res['lead_id']})\" class='btn-secondary' style='font-size:12px; height:28px; padding:0 12px; cursor:pointer;'>👉 Review in 'RAG Dossier &amp; Sequence' Tab</button>"
                         f"</div>"
-                        f"</div>"
+                        f"👉 <em>Go to 'RAG Dossier &amp; Sequence' tab to review and click 'Approve &amp; Send'.</em>"
                     )
-                elif disc.get("status") == "NOT_FOUND" or not disc.get("prospects"):
-                    overview_html = ""
-                    if disc.get("company_overview") and disc.get("company_overview") not in ["NOT FOUND", "Search Failed"]:
-                        overview_html = f"<p>{disc.get('company_overview')}</p><br>"
-                    reply_text = (
-                        f"🏢 <strong>Company Discovery: {company_target}</strong><br><br>"
-                        f"{overview_html}"
-                        f"<strong>Status: NOT FOUND</strong><br>"
-                        f"<p style='color:var(--text-muted);'>{disc.get('search_warning') or 'Search returned 0 verified leadership results for this company. Zero employee names were invented.'}</p>"
-                    )
-                else:
-                    if disc.get("data_source") == "LIVE_SEARCH":
-                        header_badge = "<span class='badge' style='background:#0a0a0a; color:#ffffff; font-weight:700;'>LIVE SEARCH • VERIFIED RESEARCH</span>"
-                    elif disc.get("is_demo_mode") or disc.get("data_source") in ["DEMO_DATA", "DEMO_MODE"]:
-                        header_badge = "<span class='badge' style='background:#f5f0e0; color:#0a0a0a; border:1px solid #e5e5e5;'>DEMO MODE • VERIFIED RESEARCH</span>"
-                    else:
-                        header_badge = "<span class='badge' style='background:#0a0a0a; color:#ffffff; font-weight:700;'>VERIFIED RESEARCH</span>"
+                    self.send_json({"reply": reply_text, "lead_id": res["lead_id"]})
+                    return
 
-                    reply_text = (
-                        f"🏢 <strong>Company Discovery: {disc['company_name']}</strong> {header_badge}<br><br>"
-                        f"<p>{disc.get('company_overview', '')}</p><br>"
-                        f"<strong>Discovered Public Decision-Makers:</strong><br>"
-                    )
-                    for idx, p in enumerate(disc.get("prospects", [])):
-                        safe_name = p['name'].replace("'", "\\'")
-                        safe_comp = disc['company_name'].replace("'", "\\'")
-                        safe_desig = p['designation'].replace("'", "\\'")
-                        safe_url = p.get('source_url', '').replace("'", "\\'")
+                # Command 2: Company-only search: "Research [Company]" (e.g. "Research NVIDIA", "Research Google")
+                elif parsed["type"] == "company_discovery":
+                    company_target = parsed["company"]
+                    mode = parsed.get("mode", "live")
+                    disc = orchestrator.discover_company(company_target, mode=mode)
 
-                        v_status = p.get("verification_status", "UNVERIFIED")
-                        p_desig = p.get("designation", "")
-                        if v_status == "ROLE_NOT_VERIFIED" or p_desig == "Role not verified":
-                            role_html = "<span style='color:var(--text-muted); font-weight:600;'>Role not verified</span> <span class='badge' style='background:#f5f0e0; color:var(--text-secondary); border:1px solid #e5e5e5; font-size:10px;'>ROLE NOT VERIFIED</span>"
-                        elif v_status == "CONFLICTING_SOURCES" or "Conflicting sources" in p_desig:
-                            role_html = "<span style='color:var(--text-primary); font-weight:600;'>Conflicting sources – manual verification required</span> <span class='badge' style='background:#ffb084; color:#0a0a0a; border:1px solid rgba(10,10,10,0.12); font-size:10px;'>CONFLICTING SOURCES</span>"
-                        else:
-                            role_html = f"<span style='color:var(--text-primary); font-weight:600;'>{p_desig}</span> <span class='badge' style='background:#0a0a0a; color:#ffffff; font-weight:700; font-size:10px;'>VERIFIED</span>"
-
-                        reply_text += (
-                            f"<div style='background:#ffffff; border:1px solid #e5e5e5; padding:16px; border-radius:16px; margin:10px 0; box-shadow:0 1px 4px rgba(10,10,10,0.03);'>"
-                            f"<strong style='color:#0a0a0a; font-size:15px;'>{p['name']}</strong> — {role_html}<br>"
-                            f"<small style='color:var(--text-secondary);'>{p.get('professional_relevance', '')}</small><br>"
-                            f"<a href='{p.get('source_url', '#')}' target='_blank' style='color:#0a0a0a; text-decoration:underline; font-weight:500; font-size:12px;'>🔗 Source: {p.get('source_title', p.get('source_url', 'Verified Source'))}</a><br>"
-                            f"<small style='color:var(--text-muted);'>🕒 Retrieved: {p.get('retrieval_timestamp', disc.get('retrieval_timestamp', 'N/A'))} | Status: {p.get('search_status', disc.get('search_status', 'SUCCESS'))}</small><br>"
-                            f"<button onclick=\"launchProspectFromChat('{safe_name}', '{safe_comp}', '{safe_desig}', '{safe_url}')\" class='btn-action-sm' style='margin-top:10px;'>⚡ Research {p['name']}</button>"
+                    # Company discovery response
+                    if disc.get("status") == "SEARCH_FAILED":
+                        reply_text = (
+                            f"🏢 <strong>Company Discovery: {html.escape(company_target)}</strong><br><br>"
+                            f"<div style='background:#f5f0e0; border:1px solid #e5e5e5; color:#0a0a0a; padding:16px; border-radius:16px; margin:8px 0;'>"
+                            f"<strong>Search Status: Connection Timed Out</strong><br>"
+                            f"{html.escape(disc.get('search_error') or 'DuckDuckGo search connection timed out.')}<br><br>"
+                            f"<div style='background:#ffffff; border:1px solid #e5e5e5; padding:10px; border-radius:12px; font-size:12px; color:var(--text-secondary);'>"
+                            f"🛡️ <strong>Anti-Hallucination Policy:</strong> Zero artificial or unverified employee names were generated."
+                            f"</div>"
                             f"</div>"
                         )
+                    elif disc.get("status") == "NOT_FOUND" or not disc.get("prospects"):
+                        overview_html = ""
+                        if disc.get("company_overview") and disc.get("company_overview") not in ["NOT FOUND", "Search Failed"]:
+                            overview_html = f"<p>{html.escape(disc.get('company_overview'))}</p><br>"
+                        reply_text = (
+                            f"🏢 <strong>Company Discovery: {html.escape(company_target)}</strong><br><br>"
+                            f"{overview_html}"
+                            f"<strong>Status: NOT FOUND</strong><br>"
+                            f"<p style='color:var(--text-muted);'>{html.escape(disc.get('search_warning') or 'Search returned 0 verified leadership results for this company. Zero employee names were invented.')}</p>"
+                        )
+                    else:
+                        if disc.get("data_source") == "LIVE_SEARCH":
+                            header_badge = "<span class='badge' style='background:#0a0a0a; color:#ffffff; font-weight:700;'>LIVE SEARCH • VERIFIED RESEARCH</span>"
+                        elif disc.get("is_demo_mode") or disc.get("data_source") in ["DEMO_DATA", "DEMO_MODE"]:
+                            header_badge = "<span class='badge' style='background:#f5f0e0; color:#0a0a0a; border:1px solid #e5e5e5;'>DEMO MODE • VERIFIED RESEARCH</span>"
+                        else:
+                            header_badge = "<span class='badge' style='background:#0a0a0a; color:#ffffff; font-weight:700;'>VERIFIED RESEARCH</span>"
 
-                self.send_json({"reply": reply_text})
-                return
+                        reply_text = (
+                            f"🏢 <strong>Company Discovery: {html.escape(disc['company_name'])}</strong> {header_badge}<br><br>"
+                            f"<p>{html.escape(disc.get('company_overview', ''))}</p><br>"
+                            f"<strong>Discovered Public Decision-Makers:</strong><br>"
+                        )
+                        for idx, p in enumerate(disc.get("prospects", [])):
+                            btn_payload = html.escape(json.dumps({
+                                "name": p.get("name", ""),
+                                "company": disc.get("company_name", company_target),
+                                "designation": p.get("designation", ""),
+                                "source_url": p.get("source_url", "")
+                            }), quote=True)
 
-            # Default: Conversational response
-            try:
-                reply = ollama.generate(
-                    prompt=msg,
-                    system_prompt=(
-                        "You are an AI sales outreach strategist and autonomous sales agent assistant. "
-                        "Assist the user with prospecting strategy, review drafts, or explain your decision-making framework."
+                            v_status = p.get("verification_status", "UNVERIFIED")
+                            p_desig = p.get("designation", "")
+                            if v_status == "ROLE_NOT_VERIFIED" or p_desig == "Role not verified":
+                                role_html = "<span style='color:var(--text-muted); font-weight:600;'>Role not verified</span> <span class='badge' style='background:#f5f0e0; color:var(--text-secondary); border:1px solid #e5e5e5; font-size:10px;'>ROLE NOT VERIFIED</span>"
+                            elif v_status == "CONFLICTING_SOURCES" or "Conflicting sources" in p_desig:
+                                role_html = "<span style='color:var(--text-primary); font-weight:600;'>Conflicting sources – manual verification required</span> <span class='badge' style='background:#ffb084; color:#0a0a0a; border:1px solid rgba(10,10,10,0.12); font-size:10px;'>CONFLICTING SOURCES</span>"
+                            else:
+                                role_html = f"<span style='color:var(--text-primary); font-weight:600;'>{html.escape(p_desig)}</span> <span class='badge' style='background:#0a0a0a; color:#ffffff; font-weight:700; font-size:10px;'>VERIFIED</span>"
+
+                            src_url = p.get('source_url', '#')
+                            src_title = p.get('source_title', src_url or 'Verified Source')
+                            reply_text += (
+                                f"<div style='background:#ffffff; border:1px solid #e5e5e5; padding:16px; border-radius:16px; margin:10px 0; box-shadow:0 1px 4px rgba(10,10,10,0.03);'>"
+                                f"<strong style='color:#0a0a0a; font-size:15px;'>{html.escape(p['name'])}</strong> — {role_html}<br>"
+                                f"<small style='color:var(--text-secondary);'>{html.escape(p.get('professional_relevance', ''))}</small><br>"
+                                f"<a href='{html.escape(src_url, quote=True)}' target='_blank' style='color:#0a0a0a; text-decoration:underline; font-weight:500; font-size:12px;'>🔗 Source: {html.escape(src_title)}</a><br>"
+                                f"<small style='color:var(--text-muted);'>🕒 Retrieved: {html.escape(p.get('retrieval_timestamp', disc.get('retrieval_timestamp', 'N/A')))} | Status: {html.escape(p.get('search_status', disc.get('search_status', 'SUCCESS')))}</small><br>"
+                                f"<button data-prospect=\"{btn_payload}\" onclick=\"launchProspectFromChat(this)\" class='btn-action-sm' style='margin-top:10px;'>⚡ Research {html.escape(p['name'])}</button>"
+                                f"</div>"
+                            )
+
+                    self.send_json({"reply": reply_text, "discovery_data": disc})
+                    return
+
+                # Default: Conversational response
+                try:
+                    reply = ollama.generate(
+                        prompt=msg,
+                        system_prompt=(
+                            "You are an AI sales outreach strategist and autonomous sales agent assistant. "
+                            "Assist the user with prospecting strategy, review drafts, or explain your decision-making framework."
+                        )
                     )
-                )
-            except Exception:
-                reply = (
-                    "I'm ready to assist! Here are the supported commands:<br>"
-                    "• <code>Research NVIDIA</code> (or <code>Research Google</code>) — Discover company overview & verified leadership<br>"
-                    "• <code>Research Satya Nadella at Microsoft, CEO</code> — Direct prospect research & sequence drafting<br>"
-                    "• Or click <strong>⚡ Use Demo Lead</strong> in the top header for instant 1-click testing!"
-                )
+                except Exception:
+                    reply = (
+                        "I'm ready to assist! Here are the supported commands:<br>"
+                        "• <code>Research NVIDIA</code> (or <code>Research Google</code>) — Discover company overview &amp; verified leadership<br>"
+                        "• <code>Research Satya Nadella at Microsoft, CEO</code> — Direct prospect research &amp; sequence drafting<br>"
+                        "• Or click <strong>⚡ Demo lead</strong> in the top header for instant 1-click testing!"
+                    )
 
-            self.send_json({"reply": reply})
+                self.send_json({"reply": reply})
+                return
+        except Exception as e:
+            self.send_json({"status": "error", "error": str(e)}, status=500)
             return
 
         self.send_error(404)
 
-    def send_json(self, data: Any):
+    def send_json(self, data: Any, status: int = 200):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
 def start_server(port: int = 8000):
-    socketserver.TCPServer.allow_reuse_address = True
-    server = socketserver.TCPServer(("", port), AgentWebHandler)
-    print(f"🚀 Sales Outreach Agent Web UI running at http://localhost:{port}")
+    actual_port = int(os.getenv("PORT", port))
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    server = socketserver.ThreadingTCPServer(("0.0.0.0", actual_port), AgentWebHandler)
+    print(f"🚀 Sales Outreach Agent Web UI running at http://localhost:{actual_port}")
     server.serve_forever()
 
 if __name__ == "__main__":
