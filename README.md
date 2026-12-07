@@ -133,19 +133,31 @@ Available CLI commands:
 
 ---
 
-## 🤖 LLM Provider Configuration (NVIDIA NIM / Gemini / Ollama)
+## 🤖 LLM Provider Configuration (NVIDIA NIM / FreeLLMAPI / Gemini / Ollama)
 
-The agent supports three LLM backends in priority order:
+The agent supports four LLM backends via `OllamaClient` (`sales_agent/llm/ollama_client.py`):
 
-| Priority | Provider | How to configure |
+| Provider | Env Variables | Notes |
 |---|---|---|
-| 1 | **NVIDIA NIM** (Recommended) | Add `NVIDIA_API_KEY=nvapi-...` env var or enter in Settings UI |
-| 2 | **Google Gemini** | Add `GEMINI_API_KEY=AIza...` env var or enter in Settings UI |
-| 3 | **Local Ollama** | Run `ollama serve` locally (zero config needed) |
+| **NVIDIA NIM** (Default cloud) | `NVIDIA_API_KEY`, `NVIDIA_MODEL` | Priority 1 when key is set; also configurable in Settings UI |
+| **Google Gemini** | `GEMINI_API_KEY`, `GEMINI_MODEL` | Priority 2 when key is set; also configurable in Settings UI |
+| **Local Ollama** (Default local) | `OLLAMA_BASE_URL`, `OLLAMA_MODEL` | Run `ollama serve` locally (`http://localhost:11434`) |
+| **FreeLLMAPI** (OpenAI-compatible) | `FREELLMAPI_BASE_URL`, `FREELLMAPI_API_KEY`, `FREELLMAPI_MODEL` | Set `LLM_PROVIDER=freellmapi` to make FreeLLMAPI primary, or leave `LLM_PROVIDER=auto` to use it as fallback |
 
-Get a free NVIDIA NIM API key at [build.nvidia.com](https://build.nvidia.com). Default model: `meta/llama-3.3-70b-instruct`.
+See `.env.example` for copy-pasteable environment configuration (local `.env` is loaded safely without overwriting existing OS environment variables and is gitignored).
+
+Get a free NVIDIA NIM API key at [build.nvidia.com](https://build.nvidia.com). Default model: `nvidia/nemotron-3.5-lightning-30b-a3b` (override via `NVIDIA_MODEL`; automatically resolves an active model if a configured model returns HTTP 404/410).
+
+For FreeLLMAPI, default configuration uses:
+- `FREELLMAPI_BASE_URL=http://127.0.0.1:31415/v1`
+- `FREELLMAPI_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free`
 
 The active provider and model are shown in the **Status badge** in the Web UI header.
+
+### 🌐 Networking Notes for FreeLLMAPI (Docker / Railway / Render)
+- **Local macOS / Linux host:** `FREELLMAPI_BASE_URL=http://127.0.0.1:31415/v1` reaches the local FreeLLMAPI daemon directly (loopback requests bypass `HTTP_PROXY`/`HTTPS_PROXY` automatically).
+- **Inside Docker Desktop (Mac/Windows):** `127.0.0.1` inside a container points to the container itself, not the Mac host. Set `FREELLMAPI_BASE_URL=http://host.docker.internal:31415/v1` (on Linux Docker, add `--add-host=host.docker.internal:host-gateway`).
+- **On Railway / Render / Cloud deployments:** A daemon bound to `127.0.0.1:31415` on your local laptop is NOT reachable from cloud containers. Either set `FREELLMAPI_BASE_URL` to a publicly reachable HTTPS endpoint/tunnel exposing FreeLLMAPI, or use `NVIDIA_API_KEY` / `GEMINI_API_KEY` on cloud deployments.
 
 ---
 

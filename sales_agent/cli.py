@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+from typing import Dict, Any, Optional
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -11,7 +12,7 @@ from sales_agent.config import config
 from sales_agent.db import Database
 from sales_agent.llm.ollama_client import OllamaClient
 from sales_agent.agents.orchestrator import OutreachOrchestrator
-from sales_agent.commands import parse_user_command
+from sales_agent.commands import parse_user_command, validate_discovery_limit
 
 console = Console()
 
@@ -185,18 +186,36 @@ def handle_settings(db: Database):
     current = db.get_product_settings()
     console.print(Panel(
         f"[bold]1. Product Name:[/bold] {current.get('product_name')}\n"
-        f"[bold]2. What It Does:[/bold] {current.get('what_it_does')}\n"
-        f"[bold]3. Sender Name:[/bold] {current.get('sender_name')}\n"
-        f"[bold]4. Company Name:[/bold] {current.get('company_name')}\n"
-        f"[bold]5. Meeting Link:[/bold] {current.get('calendly_link') or '(none)'}",
-        title="Current 'My Product' Settings",
+        f"[bold]2. Product Description:[/bold] {current.get('what_it_does')}\n"
+        f"[bold]3. Problems Solved:[/bold] {current.get('problems_solved') or '(not set)'}\n"
+        f"[bold]4. Ideal Customer Profile (ICP):[/bold] {current.get('ideal_customer_profile') or '(not set)'}\n"
+        f"[bold]5. Target Industries:[/bold] {current.get('target_industries') or '(auto-inferred)'}\n"
+        f"[bold]6. Target Geography:[/bold] {current.get('target_geography') or '(unrestricted)'}\n"
+        f"[bold]7. Target Company Size:[/bold] {current.get('target_company_size') or '(not set)'}\n"
+        f"[bold]8. Target Buyer Roles:[/bold] {current.get('target_buyer_roles') or '(auto-inferred)'}\n"
+        f"[bold]9. Excluded Industries/Companies:[/bold] {current.get('excluded_entities') or '(none)'}\n"
+        f"[bold]10. Relevant Keywords:[/bold] {current.get('relevant_keywords') or '(none)'}\n"
+        f"[bold]11. Minimum Buyer-Fit Score (0-100):[/bold] {current.get('min_fit_score', '60')}\n"
+        f"[bold]12. Sender Name:[/bold] {current.get('sender_name')}\n"
+        f"[bold]13. Company Name:[/bold] {current.get('company_name')}\n"
+        f"[bold]14. Meeting Link:[/bold] {current.get('calendly_link') or '(none)'}",
+        title="Current 'My Product' & Autonomous ICP Settings",
         border_style="cyan"
     ))
 
     choice = Prompt.ask("Do you want to edit these settings? (y/n)", choices=["y", "n"], default="n")
     if choice == "y":
         p_name = Prompt.ask("Product Name", default=current.get("product_name"))
-        w_does = Prompt.ask("What Product Does", default=current.get("what_it_does"))
+        w_does = Prompt.ask("Product Description (What It Does)", default=current.get("what_it_does"))
+        probs = Prompt.ask("Problems Solved", default=current.get("problems_solved", ""))
+        icp = Prompt.ask("Ideal Customer Profile (ICP)", default=current.get("ideal_customer_profile", ""))
+        inds = Prompt.ask("Target Industries (comma-separated)", default=current.get("target_industries", ""))
+        geo = Prompt.ask("Target Geography (e.g. North America, Europe, India)", default=current.get("target_geography", ""))
+        c_size = Prompt.ask("Target Company Size (e.g. Mid-Market, Enterprise)", default=current.get("target_company_size", ""))
+        roles = Prompt.ask("Target Buyer Roles / Titles (comma-separated)", default=current.get("target_buyer_roles", ""))
+        excl = Prompt.ask("Excluded Industries or Companies (comma-separated)", default=current.get("excluded_entities", ""))
+        kws = Prompt.ask("Relevant Keywords (comma-separated)", default=current.get("relevant_keywords", ""))
+        min_fit = Prompt.ask("Minimum Acceptable Buyer-Fit Score (0-100)", default=str(current.get("min_fit_score", "60")))
         s_name = Prompt.ask("Your Name (Sender)", default=current.get("sender_name"))
         c_name = Prompt.ask("Your Company Name", default=current.get("company_name"))
         cal = Prompt.ask("Meeting Link", default=current.get("calendly_link", ""))
@@ -204,11 +223,138 @@ def handle_settings(db: Database):
         db.save_product_settings({
             "product_name": p_name,
             "what_it_does": w_does,
+            "product_description": w_does,
+            "problems_solved": probs,
+            "ideal_customer_profile": icp,
+            "target_industries": inds,
+            "target_geography": geo,
+            "target_company_size": c_size,
+            "target_buyer_roles": roles,
+            "excluded_entities": excl,
+            "relevant_keywords": kws,
+            "min_fit_score": min_fit,
             "sender_name": s_name,
             "company_name": c_name,
-            "calendly_link": cal
+            "calendly_link": cal,
         })
-        console.print("[bold green]✔ Settings saved successfully! Every future email will use ONLY these details.[/bold green]")
+        console.print("[bold green]✔ Settings & ICP saved! Every future discovery run and draft will use these settings.[/bold green]")
+
+
+def _display_discovery_summary_and_review(orchestrator: OutreachOrchestrator, review_data: Dict[str, Any]):
+    """Render full discovery run telemetry, qualified prospects, manual review queue, rejections, and duplicates."""
+    run = review_data.get("run") if "run" in review_data else review_data
+    summary = review_data.get("summary") or (run or {}).get("summary") or {
+        "search_results_retrieved": (run or {}).get("search_results_retrieved", 0),
+        "unique_companies_discovered": (run or {}).get("unique_companies_discovered", (run or {}).get("companies_discovered", 0)),
+        "companies_researched": (run or {}).get("companies_researched", (run or {}).get("companies_discovered", 0)),
+        "companies_discovered": (run or {}).get("companies_discovered", 0),
+        "decision_makers_identified": (run or {}).get("decision_makers_identified", 0),
+        "qualified_added": (run or {}).get("qualified_added", 0),
+        "manual_review_count": (run or {}).get("manual_review_count", 0),
+        "rejected_count": (run or {}).get("rejected_count", 0),
+        "duplicates_skipped": (run or {}).get("duplicates_skipped", 0),
+        "drafts_created": (run or {}).get("drafts_created", 0),
+    }
+    qualified = review_data.get("qualified", [])
+    manual_review = review_data.get("manual_review", [])
+    rejected = review_data.get("rejected", [])
+    duplicates = review_data.get("duplicates", [])
+
+    console.print(Panel(
+        f"[bold white]Run ID:[/bold white] {(run or {}).get('run_id', 'N/A')} | "
+        f"[bold cyan]Product:[/bold cyan] {(review_data.get('product_profile') or {}).get('product_name') or (run or {}).get('product_name', '')}\n"
+        f"[bold]Search Results Retrieved:[/bold] {summary.get('search_results_retrieved', 0)} | "
+        f"[bold]Unique Companies Discovered:[/bold] {summary.get('unique_companies_discovered', summary.get('companies_discovered', 0))} | "
+        f"[bold]Companies Researched:[/bold] {summary.get('companies_researched', summary.get('companies_discovered', 0))}\n"
+        f"[bold]Decision-Makers Identified:[/bold] {summary.get('decision_makers_identified', 0)} | "
+        f"[bold green]Qualified Added:[/bold green] {summary.get('qualified_added', 0)} | "
+        f"[bold yellow]Manual Review:[/bold yellow] {summary.get('manual_review_count', 0)}\n"
+        f"[bold red]Rejected:[/bold red] {summary.get('rejected_count', 0)} | "
+        f"[bold]Duplicates Skipped:[/bold] {summary.get('duplicates_skipped', 0)} | "
+        f"[bold]Drafts Awaiting Approval:[/bold] {summary.get('drafts_created', 0)}",
+        title="Autonomous Product-Driven Discovery Report",
+        border_style="cyan",
+    ))
+
+    if qualified:
+        table = Table(title="Verified & Qualified Prospects Added (Awaiting Human Approval)", show_lines=True)
+        table.add_column("Lead ID", style="cyan", width=8)
+        table.add_column("Prospect", style="bold white")
+        table.add_column("Role", style="magenta")
+        table.add_column("Company", style="green")
+        table.add_column("Score", justify="center", width=8)
+        table.add_column("Email", style="yellow")
+        table.add_column("Draft", style="dim")
+        for c in qualified:
+            email_disp = c.get("email") if c.get("email_status") == "VALID" else "NOT_PROVIDED"
+            table.add_row(
+                str(c.get("lead_id") or "-"),
+                c.get("prospect_name") or "-",
+                c.get("prospect_role") or "UNKNOWN",
+                c.get("company_name") or "-",
+                f"{c.get('fit_score', 0)}/100",
+                email_disp,
+                f"Touch #{c.get('touch_id') or '-'} (AWAITING_APPROVAL)",
+            )
+        console.print(table)
+        for c in qualified[:5]:
+            ev = c.get("evidence") or {}
+            urls = c.get("source_urls") or []
+            console.print(
+                f"  [dim]• Lead #{c.get('lead_id')} Evidence:[/dim] {ev.get('explanation') or c.get('decision_reason', '')}"
+            )
+            if urls:
+                console.print(f"    [dim]Sources:[/dim] {', '.join(urls[:3])}")
+
+    if manual_review:
+        console.print("\n[bold yellow]Prospects Requiring Manual Review (Not Auto-Qualified):[/bold yellow]")
+        for m in manual_review:
+            urls = m.get("source_urls") or []
+            console.print(
+                f"  [yellow]#{m.get('id')}[/yellow] {m.get('prospect_name') or '(No Name)'} • "
+                f"{m.get('prospect_role') or 'Role Unverified'} @ [bold]{m.get('company_name')}[/bold] "
+                f"(Score: {m.get('fit_score', 0)}/100) — {m.get('decision_reason')}"
+            )
+            if urls:
+                console.print(f"    [dim]Sources:[/dim] {', '.join(urls[:3])}")
+
+    if rejected:
+        console.print("\n[bold red]Rejected Prospects / Companies:[/bold red]")
+        for r in rejected:
+            console.print(
+                f"  [red]✗[/red] {r.get('prospect_name') or r.get('company_name')} "
+                f"({r.get('company_name')}, Score {r.get('fit_score', 0)}/100): {r.get('decision_reason')}"
+            )
+
+    if duplicates:
+        console.print("\n[dim]Duplicate Records Skipped (Existing History Preserved):[/dim]")
+        for d in duplicates:
+            console.print(f"  • {d.get('prospect_name')} @ {d.get('company_name')} -> {d.get('decision_reason')}")
+
+
+def handle_autonomous_discovery(orchestrator: OutreachOrchestrator, limit: Optional[int] = None):
+    """Run autonomous discovery. `limit=None` means every discovered company is processed."""
+    limit, limit_error = validate_discovery_limit(limit)
+    if limit_error:
+        console.print(f"[red]{limit_error}[/red]")
+        return
+    scope_label = "all discovered companies" if limit is None else f"limit {limit}"
+    console.print(f"\n[bold cyan]⚡ Running Autonomous Product-Driven Lead Discovery ({scope_label})...[/bold cyan]")
+    with console.status("[bold green]Loading product settings, querying live search, verifying decision-makers & scoring fit..."):
+        res = orchestrator.run_autonomous_discovery(limit=limit)
+    _display_discovery_summary_and_review(orchestrator, res)
+
+
+def handle_discovery_review(orchestrator: OutreachOrchestrator, run_id: str = None):
+    review = orchestrator.get_discovery_review(run_id=run_id)
+    if not review.get("run"):
+        if run_id:
+            console.print(f"[yellow]Discovery run '{run_id}' was not found.[/yellow]")
+        else:
+            console.print("[yellow]No autonomous discovery runs found yet. Run 'discover' first.[/yellow]")
+        return
+    _display_discovery_summary_and_review(orchestrator, review)
+    console.print("[dim]Tip: Inspect full lead dossier with 'show <lead_id>' or approve drafts with 'approve <touch_id>'.[/dim]")
 
 def handle_demo_lead(orchestrator: OutreachOrchestrator, db: Database):
     console.print("[bold cyan]Choose a pre-configured offline demo lead:[/bold cyan]")
@@ -363,8 +509,10 @@ def main():
                     "      Load 1 of 3 realistic offline demo leads (Founder, HR Head, CTO)\n\n"
                     "  [bold green]approve <touch_id>[/bold green]\n"
                     "      Approve & Send a drafted touchpoint (Human-in-the-loop)\n\n"
+                    "  [bold green]discover [--limit N] | discover --review[/bold green]\n"
+                    "      Run autonomous product-driven prospect discovery or inspect discovery results\n\n"
                     "  [bold green]settings[/bold green]\n"
-                    "      View and update 'My Product' settings (product name, description, sender)\n\n"
+                    "      View and update 'My Product' & ICP targeting settings\n\n"
                     "  [bold green]research <Name> at <Company>, <Role>[/bold green]\n"
                     "      Quick research & launch (e.g. 'research Jensen Huang at NVIDIA, CEO')\n\n"
                     "  [bold green]add[/bold green]\n"
@@ -423,22 +571,30 @@ def main():
 
             elif action in ["research", "prospect", "discover"] or (action == "add" and " at " in arg):
                 parsed = parse_user_command(cmd)
-                if parsed["type"] == "named_lead":
+                if parsed["type"] == "autonomous_discovery" and parsed.get("error"):
+                    console.print(f"[red]{parsed['error']}[/red]")
+                elif parsed["type"] == "autonomous_discovery":
+                    if parsed.get("review"):
+                        handle_discovery_review(orchestrator, run_id=parsed.get("run_id"))
+                    else:
+                        handle_autonomous_discovery(orchestrator, limit=parsed.get("limit"))
+                elif parsed["type"] == "named_lead":
                     p_name = parsed["name"]
                     p_comp = parsed["company"]
                     p_role = parsed["role"]
-                    email = f"{p_name.lower().replace(' ', '.')}@{p_comp.lower().replace(' ', '')}.com"
+                    email = parsed.get("email", "")
+                    ind = parsed.get("industry", "")
 
                     console.print(f"[bold cyan]Initiating Autonomous Pipeline for {p_name} at {p_comp} ({p_role})...[/bold cyan]")
-                    with console.status(f"[bold green]DuckDuckGo search + RAG scoring + Sequence Drafting..."):
+                    with console.status(f"[bold green]DuckDuckGo search + verification + Sequence Drafting..."):
                         result = orchestrator.onboard_and_launch_lead(
                             name=p_name,
                             company=p_comp,
                             role=p_role,
                             email=email,
-                            industry="Technology"
+                            industry=ind
                         )
-                    console.print(f"[bold green]✔ Lead onboarded and Touch #1 drafted (Awaiting Approval)![/bold green] (Lead ID: {result['lead_id']})")
+                    console.print(f"[bold green]✔ Lead onboarded and Touch #1 drafted (Awaiting Approval)![/bold green] (Lead ID: {result['lead_id']}, Email: {result.get('email_validation', {}).get('status', 'NOT_PROVIDED')})")
                     show_lead_details(db, result["lead_id"])
                 elif parsed["type"] == "company_discovery":
                     handle_company_discovery(orchestrator, db, parsed["company"], mode=parsed.get("mode", "live"))
@@ -447,15 +603,15 @@ def main():
                     if company_name:
                         handle_company_discovery(orchestrator, db, company_name, mode="live")
                     else:
-                        console.print("[yellow]Please specify a company or prospect. Example: 'research NVIDIA' or 'research Satya Nadella at Microsoft, CEO'[/yellow]")
+                        console.print("[yellow]Please specify a company or prospect. Example: 'research NVIDIA' or 'Jensen Huang, NVIDIA, CEO'[/yellow]")
 
             elif action == "add":
                 console.print("[bold cyan]Enter Lead Details for Research & Outreach:[/bold cyan]")
                 name = Prompt.ask("Prospect Full Name").strip()
                 company = Prompt.ask("Company Name").strip()
                 role = Prompt.ask("Job Title / Role (e.g. VP Sales, CTO)").strip()
-                email = Prompt.ask("Email (optional, simulated)", default=f"{name.lower().replace(' ', '.')}@{company.lower().replace(' ', '')}.com")
-                industry = Prompt.ask("Industry (e.g. SaaS, Fintech, AI)", default="Technology")
+                email = Prompt.ask("Email (optional; leave blank if not provided)", default="").strip()
+                industry = Prompt.ask("Industry (optional, e.g. SaaS, Fintech, Manufacturing)", default="").strip()
 
                 with console.status(f"[bold green]Running Multi-Agent Pipeline for {name} at {company}..."):
                     result = orchestrator.onboard_and_launch_lead(
@@ -466,7 +622,7 @@ def main():
                         industry=industry
                     )
 
-                console.print(f"[bold green]✔ Lead onboarded and Touch #1 drafted (Awaiting Approval)![/bold green] (Lead ID: {result['lead_id']})")
+                console.print(f"[bold green]✔ Lead onboarded and Touch #1 drafted (Awaiting Approval)![/bold green] (Lead ID: {result['lead_id']}, Email: {result.get('email_validation', {}).get('status', 'NOT_PROVIDED')})")
                 show_lead_details(db, result["lead_id"])
 
             elif action == "reply":
@@ -532,6 +688,26 @@ def main():
                 console.print(f"Installed Models on Ollama: {models or 'None found'}")
 
             else:
+                # Try universal structured command/identity parser before conversational fallback
+                parsed_cmd = parse_user_command(cmd)
+                if parsed_cmd["type"] == "named_lead":
+                    p_name = parsed_cmd["name"]
+                    p_comp = parsed_cmd["company"]
+                    p_role = parsed_cmd["role"]
+                    result = orchestrator.onboard_and_launch_lead(
+                        name=p_name,
+                        company=p_comp,
+                        role=p_role,
+                        email=parsed_cmd.get("email", ""),
+                        industry=parsed_cmd.get("industry", ""),
+                    )
+                    console.print(f"[bold green]✔ Lead onboarded and Touch #1 drafted (Awaiting Approval)![/bold green] (Lead ID: {result['lead_id']})")
+                    show_lead_details(db, result["lead_id"])
+                    continue
+                elif parsed_cmd["type"] == "company_discovery":
+                    handle_company_discovery(orchestrator, db, parsed_cmd["company"], mode=parsed_cmd.get("mode", "live"))
+                    continue
+
                 # Conversational AI assistant query
                 console.print("[yellow]Processing as agent conversational query...[/yellow]")
                 try:

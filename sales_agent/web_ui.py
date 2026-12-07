@@ -11,13 +11,14 @@ from sales_agent.config import config
 from sales_agent.db import Database
 from sales_agent.llm.ollama_client import OllamaClient
 from sales_agent.agents.orchestrator import OutreachOrchestrator
-from sales_agent.commands import parse_user_command
+from sales_agent.commands import parse_user_command, validate_discovery_limit
 
 db = Database()
 _boot_settings = db.get_product_settings()
 ollama = OllamaClient(
     nvidia_api_key=_boot_settings.get("nvidia_api_key") or None,
-    gemini_api_key=_boot_settings.get("gemini_api_key") or None
+    gemini_api_key=_boot_settings.get("gemini_api_key") or None,
+    freellmapi_api_key=_boot_settings.get("freellmapi_api_key") or None,
 )
 orchestrator = OutreachOrchestrator(db=db, ollama=ollama)
 
@@ -2731,14 +2732,14 @@ HTML_PAGE = """<!DOCTYPE html>
                     LIVE MARKET DEMAND MATCHING
                   </span>
                   <span id="market-matches-count-badge" class="carousel-slide-badge" style="background:var(--brand-lavender); color:var(--color-ink);">
-                    20 TARGETS EVALUATED
+                    LIVE WEB SEARCH
                   </span>
                 </div>
-                <h3 style="font-family:var(--font-display); font-size:24px; font-weight:500; margin:6px 0 2px 0;">
-                  Major Software Buyers That Need Your Specific Features
+                <h3 id="market-matcher-title" style="font-family:var(--font-display); font-size:24px; font-weight:500; margin:6px 0 2px 0;">
+                  Target Buyers Matching Your Product
                 </h3>
-                <div style="font-size:13px; color:var(--text-muted);">
-                  The agent evaluated market demand across top enterprise software buyers and mapped each to your highest-converting capability pillar.
+                <div id="market-matcher-subtitle" style="font-size:13px; color:var(--text-muted);">
+                  Live web discovery evaluating target companies against your saved product settings and capability pillars.
                 </div>
               </div>
               <button class="btn-secondary" onclick="closeMarketMatchResults()">
@@ -2976,8 +2977,11 @@ HTML_PAGE = """<!DOCTYPE html>
               <button class="btn-primary" onclick="runCompanyDiscovery()">
                 <span>Discover prospects</span>
               </button>
-              <button class="btn-clay-yellow" onclick="triggerMarketMatch()" title="Find companies needing your specific product features" style="white-space:nowrap;">
-                <span>⚡ Auto-Match for My Product</span>
+              <button class="btn-clay-yellow" onclick="runAutonomousProspectDiscovery()" title="Autonomously find companies & decision-makers matching your saved Product & ICP Settings" style="white-space:nowrap;">
+                <span>🎯 Autonomous Product Discovery</span>
+              </button>
+              <button class="btn-secondary" onclick="loadAutonomousDiscoveryReview()" title="Inspect latest discovery run results, fit scores, and manual review queue" style="white-space:nowrap;">
+                <span>Review Runs</span>
               </button>
             </div>
             <div class="search-presets-row">
@@ -2988,10 +2992,16 @@ HTML_PAGE = """<!DOCTYPE html>
                 <span class="preset-pill" onclick="setDiscoveryInput('Microsoft')">Microsoft</span>
                 <span class="preset-pill" onclick="setDiscoveryInput('Infosys')">Infosys</span>
               </div>
-              <label class="toggle-control" title="When checked, searches only offline verified datasets instead of live DuckDuckGo">
-                <input type="checkbox" id="discovery-demo-mode">
-                <span>⚡ Local Fast Mode</span>
-              </label>
+              <div style="display:flex; align-items:center; gap:12px;">
+                <label style="font-size:11.5px; color:var(--text-muted); display:flex; align-items:center; gap:6px;">
+                  <span>Autonomous Limit:</span>
+                  <input type="number" id="autonomous-discover-limit" value="" placeholder="All" min="1" title="Leave blank to process every discovered company" style="width:54px; padding:3px 6px; font-size:11.5px; border:1px solid var(--border-hairline); border-radius:var(--radius-sm);">
+                </label>
+                <label class="toggle-control" title="When checked, searches only offline verified datasets instead of live DuckDuckGo">
+                  <input type="checkbox" id="discovery-demo-mode">
+                  <span>⚡ Local Fast Mode</span>
+                </label>
+              </div>
             </div>
           </div>
 
@@ -3268,6 +3278,59 @@ HTML_PAGE = """<!DOCTYPE html>
               <input type="text" id="setting-calendly" placeholder="e.g. https://cal.com/rahul/15min" oninput="updateSettingsPreview()">
             </div>
 
+            <!-- Autonomous Discovery & ICP Criteria -->
+            <div style="margin:24px 0 16px 0; border-top:1px solid var(--border-hairline); padding-top:20px;">
+              <h3 style="font-size:15px; font-weight:600; color:var(--text-primary); display:flex; align-items:center; gap:8px; margin-bottom:4px;">
+                <span>Autonomous Lead Discovery &amp; ICP Targeting</span>
+                <span class="badge" style="background:var(--brand-lavender); color:var(--color-ink); font-size:10px;">DISCOVERY ENGINE</span>
+              </h3>
+              <p style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">
+                Every autonomous <code>discover</code> run loads these criteria dynamically to find companies, target buyer roles, and calculate 0-100 fit scores.
+              </p>
+              <div class="form-group">
+                <label>Problems solved</label>
+                <textarea id="setting-problems-solved" rows="2" placeholder="e.g. Manual SOC2 evidence collection, fragmented regression QA workflows"></textarea>
+              </div>
+              <div class="form-group">
+                <label>Ideal customer profile (ICP)</label>
+                <input type="text" id="setting-icp" placeholder="e.g. Series A-C B2B SaaS engineering and security teams with 50-500 employees">
+              </div>
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+                <div class="form-group">
+                  <label>Target industries (comma-separated)</label>
+                  <input type="text" id="setting-target-industries" placeholder="e.g. Fintech, SaaS, Healthcare">
+                </div>
+                <div class="form-group">
+                  <label>Target geography (optional)</label>
+                  <input type="text" id="setting-target-geography" placeholder="e.g. North America, United Kingdom, India">
+                </div>
+              </div>
+              <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
+                <div class="form-group">
+                  <label>Target company size</label>
+                  <input type="text" id="setting-target-company-size" placeholder="e.g. Mid-Market (100-1000 employees)">
+                </div>
+                <div class="form-group">
+                  <label>Target buyer roles / titles</label>
+                  <input type="text" id="setting-target-buyer-roles" placeholder="e.g. VP Engineering, CISO, Head of QA">
+                </div>
+              </div>
+              <div style="display:grid; grid-template-columns:2fr 1fr; gap:12px;">
+                <div class="form-group">
+                  <label>Relevant keywords (comma-separated)</label>
+                  <input type="text" id="setting-relevant-keywords" placeholder="e.g. compliance automation, CI/CD, regression testing">
+                </div>
+                <div class="form-group">
+                  <label>Min acceptable buyer-fit score (0-100)</label>
+                  <input type="number" id="setting-min-fit-score" value="60" min="0" max="100">
+                </div>
+              </div>
+              <div class="form-group">
+                <label>Excluded industries or companies (comma-separated)</label>
+                <input type="text" id="setting-excluded-entities" placeholder="e.g. Gambling, Tobacco, Competitor Corp">
+              </div>
+            </div>
+
             <!-- Product Features & Capability Pillars Builder -->
             <div style="margin:24px 0 16px 0; border-top:1px solid var(--border-hairline); padding-top:20px;">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
@@ -3301,7 +3364,7 @@ HTML_PAGE = """<!DOCTYPE html>
               <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
                 <div class="form-group">
                   <label>NVIDIA NIM API Key (nvapi-...)</label>
-                  <input type="password" id="setting-nvidia-key" placeholder="nvapi-... (Recommended for Llama-3.3-70B)">
+                  <input type="password" id="setting-nvidia-key" placeholder="nvapi-... (Recommended — NVIDIA NIM)">
                 </div>
                 <div class="form-group">
                   <label>Google Gemini API Key (AIza...)</label>
@@ -3392,6 +3455,10 @@ HTML_PAGE = """<!DOCTYPE html>
       <div class="form-group">
         <label>Role</label>
         <input type="text" id="lead-role" placeholder="e.g. CEO">
+      </div>
+      <div class="form-group">
+        <label>Email (optional)</label>
+        <input type="email" id="lead-email" placeholder="e.g. name@company.com">
       </div>
       <div class="form-group">
         <label>Industry</label>
@@ -3686,10 +3753,6 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function removeFeatureRow(idx) {
       SoundFX.playClick();
-      if (productFeaturesList.length <= 1) {
-        alert('You need at least one feature so the agent knows what to pitch.');
-        return;
-      }
       productFeaturesList.splice(idx, 1);
       renderFeaturesBuilder();
       showToast('Feature removed');
@@ -3709,30 +3772,59 @@ HTML_PAGE = """<!DOCTYPE html>
     // Live Market Demand Matcher (Feature-to-Company Matching)
     // =========================================================================
     let currentMarketMatches = [];
-
     let currentCategoryFilter = 'all';
+    let _marketMatchAbort = null;
+    let _marketMatchTimer = null;
 
     async function triggerMarketMatch(category = 'all', customCompany = '') {
       SoundFX.playSend();
       currentCategoryFilter = category;
-      showToast(customCompany ? `Scanning demand & feature fit for ${customCompany}...` : 'Evaluating major software buyers & feature fit...');
+      showToast(customCompany ? `Scanning demand & feature fit for ${customCompany}...` : 'Evaluating target buyers & product-market fit...');
+
+      if (_marketMatchAbort) {
+        try { _marketMatchAbort.abort('superseded'); } catch (_) {}
+      }
+      if (_marketMatchTimer) {
+        clearInterval(_marketMatchTimer);
+        _marketMatchTimer = null;
+      }
+
+      const ctrl = new AbortController();
+      _marketMatchAbort = ctrl;
+      const startMs = Date.now();
 
       switchTab('home');
       const section = document.getElementById('market-matcher-results-section');
       const grid = document.getElementById('market-matcher-grid');
+      const countBadge = document.getElementById('market-matches-count-badge');
+      const titleEl = document.getElementById('market-matcher-title');
+      const subEl = document.getElementById('market-matcher-subtitle');
+      if (countBadge) countBadge.innerText = 'SCANNING LIVE WEB...';
+      if (titleEl) {
+        titleEl.innerText = customCompany
+          ? `Evaluating Fit for "${customCompany}"`
+          : 'Target Buyers Matching Your Product';
+      }
+      if (subEl) {
+        subEl.innerText = 'Searching live web sources & evaluating buyer fit against your saved product settings.';
+      }
       if (section && grid) {
         section.style.display = 'block';
         grid.innerHTML = `
           <div style="grid-column:1/-1; padding:32px; text-align:center; background:#ffffff; border-radius:var(--radius-lg); border:1px solid var(--border-hairline);">
             <div style="font-size:16px; font-weight:600; color:var(--color-ink); margin-bottom:8px;">
-              ⚡ Searching Live Web &amp; Evaluating Product-Market Fit...
+              ⚡ Searching Live Web &amp; Evaluating Product-Market Fit... <span id="market-match-elapsed" style="font-size:13px; color:var(--text-muted); font-weight:500;">(0s)</span>
             </div>
-            <p style="font-size:13px; color:var(--text-muted); max-width:540px; margin:0 auto;">
+            <p style="font-size:13px; color:var(--text-muted); max-width:560px; margin:0 auto;">
               Discovering real target companies dynamically matching your saved product settings and verifying executive contacts via live search.
             </p>
           </div>
         `;
         section.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        _marketMatchTimer = setInterval(() => {
+          const el = document.getElementById('market-match-elapsed');
+          if (el) el.innerText = `(${Math.floor((Date.now() - startMs) / 1000)}s)`;
+        }, 1000);
       }
 
       // Update category filter active class
@@ -3744,41 +3836,103 @@ HTML_PAGE = """<!DOCTYPE html>
         }
       });
 
+      const timeoutId = setTimeout(() => {
+        try { ctrl.abort('timeout'); } catch (_) {}
+      }, 60000);
+
       try {
         const res = await fetch('/api/match-product', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ category, custom_company: customCompany })
+          body: JSON.stringify({ category, custom_company: customCompany }),
+          signal: ctrl.signal
         });
-        const data = await res.json();
+        const rawText = await res.text();
+        let data = {};
+        try {
+          data = rawText ? JSON.parse(rawText) : {};
+        } catch (parseErr) {
+          throw new Error(`Invalid JSON response from server (HTTP ${res.status})`);
+        }
+        if (ctrl.signal.aborted) return;
+
         if (!res.ok || data.status === 'error') {
           throw new Error(data.error || `HTTP ${res.status}`);
         }
-        if (data.status === 'ok' && data.matches && data.matches.length > 0) {
+        const diag = data.diagnostics || {};
+        if (data.status === 'ok' && Array.isArray(data.matches) && data.matches.length > 0) {
           currentMarketMatches = data.matches;
           renderMarketMatches(data.matches);
           SoundFX.playSuccess();
-          showToast(`Found ${data.matches.length} high-fit enterprise target${data.matches.length === 1 ? '' : 's'}`);
-          const countBadge = document.getElementById('market-matches-count-badge');
-          if (countBadge) countBadge.innerText = `${data.matches.length} TARGET${data.matches.length === 1 ? '' : 'S'} EVALUATED`;
+          showToast(`Found ${data.matches.length} matching target${data.matches.length === 1 ? '' : 's'}`);
+          if (countBadge) countBadge.innerText = `${data.matches.length} TARGET${data.matches.length === 1 ? '' : 'S'} MATCHED`;
+          if (subEl && (diag.timed_out || diag.llm_fallback_reason)) {
+            subEl.innerText = diag.llm_fallback_reason
+              ? `Live search results evaluated (${diag.llm_fallback_reason}).`
+              : `Completed within ${diag.elapsed_seconds || ''}s time budget.`;
+          }
         } else {
+          currentMarketMatches = [];
+          const diagErrors = Array.isArray(diag.errors) && diag.errors.length
+            ? diag.errors.slice(0, 2).map(e => escapeHtml(e)).join('<br>')
+            : '';
+          const fbNote = diag.llm_fallback_reason ? `<div style="margin-top:6px; font-size:11.5px;">AI Note: ${escapeHtml(diag.llm_fallback_reason)}</div>` : '';
+          const isFailed = diag.search_status === 'FAILED';
+          if (countBadge) countBadge.innerText = isFailed ? 'SEARCH FAILED' : '0 MATCHES FOUND';
           if (grid) {
             const msg = data.warning || (customCompany
-              ? `Could not verify public decision-makers for "${escapeHtml(customCompany)}" via DuckDuckGo. Try Company Discovery for manual recon or check another target.`
-              : `No high-confidence matches found for category "${escapeHtml(category)}". Try selecting "All Major Buyers".`);
+              ? `Could not verify live web evidence for "${escapeHtml(customCompany)}".`
+              : `No matching buyer companies found for category "${escapeHtml(category)}".`);
             grid.innerHTML = `
-              <div style="grid-column:1/-1; padding:24px; text-align:center; color:var(--text-muted);">
-                ${msg}
+              <div style="grid-column:1/-1; padding:24px; text-align:center; background:#ffffff; border:1px solid var(--border-hairline); border-radius:var(--radius-md); color:var(--text-secondary);">
+                <div style="font-weight:600; color:var(--color-ink); margin-bottom:6px;">${isFailed ? '⚠️ Live Search Could Not Complete' : 'No Matching Companies Found'}</div>
+                <div style="font-size:13px; max-width:620px; margin:0 auto;">${escapeHtml(msg)}</div>
+                ${diagErrors ? `<div style="margin-top:8px; font-size:11.5px; color:var(--text-muted);">${diagErrors}</div>` : ''}
+                ${fbNote}
+                <div style="margin-top:14px;">
+                  <button type="button" class="btn-secondary" onclick="triggerMarketMatch('${escapeHtml(category)}', '${escapeHtml(customCompany)}')">Retry Search</button>
+                </div>
               </div>
             `;
           }
-          const countBadge = document.getElementById('market-matches-count-badge');
-          if (countBadge) countBadge.innerText = '0 MATCHES';
         }
       } catch (err) {
+        if (err && (err.name === 'AbortError' || ctrl.signal.aborted)) {
+          if (ctrl.signal.reason === 'superseded') return;
+          if (countBadge) countBadge.innerText = 'TIMED OUT';
+          if (grid) {
+            grid.innerHTML = `
+              <div class="error-box" style="grid-column:1/-1; text-align:center;">
+                <strong>Request Timed Out (60s):</strong> Live web search or Local Ollama took too long to respond. Zero fake companies were generated.
+                <div style="margin-top:10px;">
+                  <button type="button" class="btn-secondary" onclick="triggerMarketMatch('${escapeHtml(category)}', '${escapeHtml(customCompany)}')">Retry Search</button>
+                </div>
+              </div>
+            `;
+          }
+          showToast('Live market match timed out after 60s');
+          return;
+        }
         console.error(err);
+        if (countBadge) countBadge.innerText = 'ERROR';
         if (grid) {
-          grid.innerHTML = `<div class="error-box" style="grid-column:1/-1;">Error matching market demand: ${escapeHtml(err.message)}</div>`;
+          grid.innerHTML = `
+            <div class="error-box" style="grid-column:1/-1;">
+              <strong>Error matching market demand:</strong> ${escapeHtml(err && err.message ? err.message : 'Unknown error')}
+              <div style="margin-top:10px;">
+                <button type="button" class="btn-secondary" onclick="triggerMarketMatch('${escapeHtml(category)}', '${escapeHtml(customCompany)}')">Retry Search</button>
+              </div>
+            </div>
+          `;
+        }
+      } finally {
+        clearTimeout(timeoutId);
+        if (_marketMatchAbort === ctrl) {
+          _marketMatchAbort = null;
+          if (_marketMatchTimer) {
+            clearInterval(_marketMatchTimer);
+            _marketMatchTimer = null;
+          }
         }
       }
     }
@@ -3807,16 +3961,64 @@ HTML_PAGE = """<!DOCTYPE html>
 
       grid.innerHTML = matches.map((m, idx) => {
         const feat = m.matched_feature || {};
+        const prov = m.source_provenance || {};
+        const methodBadge = m.discovery_method === 'OFFLINE_CATALOG_FALLBACK'
+          ? 'OFFLINE CATALOG FALLBACK'
+          : (prov.fetched_webpages > 0 ? 'LIVE SEARCH + WEBPAGE EVIDENCE' : 'LIVE WEB SEARCH');
+        const confLabel = (m.confidence_label || ((m.confidence_score || 0) >= 0.75 ? 'HIGH' : ((m.confidence_score || 0) >= 0.5 ? 'MEDIUM' : 'LOW'))).toUpperCase();
+        const _qStatus = String(m.qualification_status || '').toUpperCase();
+        const isQualified = _qStatus === 'QUALIFIED';
+        const isRejected = _qStatus === 'REJECTED';
+        const qualBadgeText = isQualified ? 'QUALIFIED' : (isRejected ? 'REJECTED' : 'MANUAL REVIEW');
+        const qualBadgeStyle = isQualified
+          ? 'background:#dcfce7; color:#15803d; border:1px solid #bbf7d0;'
+          : (isRejected
+            ? 'background:#fee2e2; color:#991b1b; border:1px solid #fecaca;'
+            : 'background:#fef3c7; color:#92400e; border:1px solid #fde68a;');
+        const confBadgeStyle = confLabel === 'HIGH'
+          ? 'background:#dcfce7; color:#15803d; border:1px solid #bbf7d0;'
+          : (confLabel === 'MEDIUM'
+            ? 'background:#e0f2fe; color:#0369a1; border:1px solid #bae6fd;'
+            : 'background:#fee2e2; color:#991b1b; border:1px solid #fecaca;');
+        const hasHook = Boolean((m.recommended_hook || '').trim());
+        const refHost = (Array.isArray(m.source_urls) && m.source_urls[0]) ? m.source_urls[0] : '';
+        const domainLine = m.website
+          ? `<div style="font-size:11px; color:var(--text-muted); margin-top:3px;"><a href="${escapeHtml(m.website)}" target="_blank" style="color:var(--brand-teal); text-decoration:none;">${escapeHtml(m.domain || m.website)}</a> • ${escapeHtml(m.verification_status || 'UNVERIFIED')}</div>`
+          : (refHost
+            ? `<div style="font-size:11px; color:var(--text-muted); margin-top:3px;">Official website unverified • Source: <a href="${escapeHtml(refHost)}" target="_blank" style="color:var(--brand-teal); text-decoration:none;">${escapeHtml(refHost.replace(/^https?:\/\/(www\.)?/i, '').split('/')[0])}</a> • ${escapeHtml(m.verification_status || 'UNVERIFIED')}</div>`
+            : `<div style="font-size:11px; color:var(--text-muted); margin-top:3px;">Official website unverified • ${escapeHtml(m.verification_status || 'UNVERIFIED')}</div>`);
+        const hookHtml = hasHook
+          ? `<div style="margin-bottom:12px; font-size:12px; line-height:1.5; color:var(--text-secondary); background:rgba(254, 243, 199, 0.4); border-left:3px solid var(--brand-yellow); padding:8px 10px; border-radius:0 var(--radius-sm) var(--radius-sm) 0;">
+              <span style="font-weight:600; color:var(--color-ink);">Tailored Pitch Hook:</span> "${escapeHtml(m.recommended_hook)}"
+            </div>`
+          : `<div style="margin-bottom:12px; font-size:11.5px; line-height:1.5; color:var(--text-muted); background:var(--surface-deep); border-left:3px solid var(--border-hairline); padding:7px 10px; border-radius:0 var(--radius-sm) var(--radius-sm) 0;">
+              No company-specific buying signal verified — generic pitch hook omitted.
+            </div>`;
+        const footerBtnHtml = isQualified
+          ? `<button class="btn-clay-pill-accent" onclick="launchMatchedProspect(${idx}, this)" style="padding:7px 14px; font-size:12px;">
+                <span>Draft Tailored Pitch →</span>
+              </button>`
+          : (isRejected
+            ? `<button class="btn-secondary" disabled style="padding:7px 14px; font-size:12px; opacity:0.6; cursor:not-allowed;">
+                <span>Rejected — No Draft</span>
+              </button>`
+            : `<button class="btn-secondary" onclick="launchMatchedProspect(${idx}, this)" style="padding:7px 14px; font-size:12px;">
+                <span>Hold in Manual Review</span>
+              </button>`);
         return `
           <div class="matcher-card">
             <div class="matcher-card-header">
               <div style="flex:1;">
                 <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-                  <span style="width:9px; height:9px; border-radius:50%; background:#22c55e; display:inline-block;"></span>
+                  <span style="width:9px; height:9px; border-radius:50%; background:${m.verification_status === 'VERIFIED' ? '#22c55e' : '#f59e0b'}; display:inline-block;"></span>
                   <strong style="font-size:16px; color:var(--color-ink);">${escapeHtml(m.company)}</strong>
-                  <span class="matcher-fit-badge">⚡ ${m.fit_score}% FIT SCORE</span>
-                  <span style="font-size:10.5px; font-weight:600; color:var(--text-muted); background:var(--surface-deep); padding:2px 8px; border-radius:var(--radius-pill); border:1px solid var(--border-hairline);">${escapeHtml(m.category || 'Enterprise')}</span>
+                  <span class="matcher-fit-badge">⚡ ${m.fit_score ?? 0}% FIT SCORE</span>
+                  <span style="font-size:10px; font-weight:700; padding:2px 8px; border-radius:var(--radius-pill); ${qualBadgeStyle}">${escapeHtml(qualBadgeText)}</span>
+                  <span style="font-size:10px; font-weight:700; padding:2px 8px; border-radius:var(--radius-pill); ${confBadgeStyle}">${escapeHtml(confLabel)} CONFIDENCE</span>
+                  <span style="font-size:10.5px; font-weight:600; color:var(--text-muted); background:var(--surface-deep); padding:2px 8px; border-radius:var(--radius-pill); border:1px solid var(--border-hairline);">${escapeHtml(m.industry || m.category || 'Target Buyer')}</span>
+                  <span style="font-size:10px; font-weight:600; color:var(--text-muted); background:#fff; padding:2px 7px; border-radius:var(--radius-pill); border:1px solid var(--border-hairline);">${escapeHtml(methodBadge)}</span>
                 </div>
+                ${domainLine}
                 <div style="font-size:12.5px; color:var(--text-muted); margin-top:4px;">
                   ${escapeHtml(m.overview)}
                 </div>
@@ -3842,18 +4044,14 @@ HTML_PAGE = """<!DOCTYPE html>
               ${escapeHtml(m.relevance_reason || '')}
             </div>
 
-            <div style="margin-bottom:12px; font-size:12px; line-height:1.5; color:var(--text-secondary); background:rgba(254, 243, 199, 0.4); border-left:3px solid var(--brand-yellow); padding:8px 10px; border-radius:0 var(--radius-sm) var(--radius-sm) 0;">
-              <span style="font-weight:600; color:var(--color-ink);">Tailored Pitch Hook:</span> "${escapeHtml(m.recommended_hook || '')}"
-            </div>
+            ${hookHtml}
 
             <div class="matcher-footer-row">
               <div>
-                <div style="font-size:12.5px; font-weight:600; color:var(--color-ink);">${escapeHtml(m.prospect_name)}</div>
-                <div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(m.prospect_role)}</div>
+                <div style="font-size:12.5px; font-weight:600; color:var(--color-ink);">${escapeHtml(m.prospect_name || 'Executive Contact Unverified')}</div>
+                <div style="font-size:11.5px; color:var(--text-muted);">${escapeHtml(m.prospect_role || 'Role not verified')}</div>
               </div>
-              <button class="btn-clay-pill-accent" onclick="launchMatchedProspect(${idx}, this)" style="padding:7px 14px; font-size:12px;">
-                <span>Draft Tailored Pitch →</span>
-              </button>
+              ${footerBtnHtml}
             </div>
           </div>
         `;
@@ -3863,18 +4061,43 @@ HTML_PAGE = """<!DOCTYPE html>
     async function launchMatchedProspect(matchIndex, btnEl) {
       if (!currentMarketMatches || !currentMarketMatches[matchIndex]) return;
       const m = currentMarketMatches[matchIndex];
-      if (btnEl) { btnEl.disabled = true; btnEl.innerHTML = '<span>Drafting...</span>'; }
+      const _launchStatus = String(m.qualification_status || '').toUpperCase();
+      const isQualified = _launchStatus === 'QUALIFIED';
+      const isRejected = _launchStatus === 'REJECTED';
+      if (isRejected) {
+        showToast(`${m.company} was REJECTED by qualification policy — no draft can be created.`);
+        if (btnEl) { btnEl.disabled = true; btnEl.innerHTML = '<span>Rejected — No Draft</span>'; }
+        return;
+      }
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = isQualified ? '<span>Drafting...</span>' : '<span>Saving to Manual Review...</span>';
+      }
 
       SoundFX.playSend();
-      showToast(`Initiating feature-tailored outreach for ${m.prospect_name} at ${m.company}...`);
+      if (isQualified) {
+        showToast(`Initiating feature-tailored outreach for ${m.prospect_name} at ${m.company}...`);
+      } else {
+        showToast(`Holding unverified candidate ${m.company} in Manual Review (no fake lead created)...`);
+      }
 
       const dossier = m.context_dossier ? { ...m.context_dossier } : {};
+      dossier.buyer_verified = m.buyer_verified;
+      dossier.company_verified = m.company_verified;
+      dossier.qualification_status = m.qualification_status;
+      dossier.domain = m.domain || dossier.domain || '';
+      dossier.website = m.website || dossier.website || '';
+      dossier.source_urls = m.source_urls || dossier.source_urls || [];
       dossier.feature_fit = {
         feature: m.matched_feature?.name || 'Autonomous Outreach',
         headline: m.matched_feature?.headline || '',
         why_it_fits: m.relevance_reason || '',
         tailored_pitch_hook: m.recommended_hook || '',
-        fit_score: m.fit_score || 90
+        fit_score: (m.fit_score !== undefined && m.fit_score !== null) ? m.fit_score : 0,
+        company_fit_score: m.company_fit_score ?? 0,
+        decision_maker_fit_score: m.decision_maker_fit_score ?? 0,
+        overall_qualification_score: m.overall_qualification_score ?? m.fit_score ?? 0,
+        score_breakdown: m.score_breakdown || {}
       };
 
       try {
@@ -3883,12 +4106,18 @@ HTML_PAGE = """<!DOCTYPE html>
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             company: m.company,
-            name: m.prospect_name,
-            designation: m.prospect_role,
+            name: m.prospect_name || 'Executive Contact Unverified',
+            designation: m.prospect_role || 'Role not verified',
             context_dossier: dossier
           })
         });
         const data = await res.json();
+        if (data.status === 'MANUAL_REVIEW' || data.queued_for_manual_review) {
+          SoundFX.playSuccess();
+          showToast(`${m.company} held in Manual Review (candidate #${data.candidate_id}) — no fake lead created.`);
+          if (btnEl) { btnEl.disabled = true; btnEl.innerHTML = '<span>✓ Held in Manual Review</span>'; }
+          return;
+        }
         if (!res.ok || data.status === 'error' || !data.lead_id) {
           throw new Error(data.error || 'Could not draft pitch');
         }
@@ -3897,8 +4126,11 @@ HTML_PAGE = """<!DOCTYPE html>
         await loadLeads();
         await selectLead(data.lead_id);
       } catch (err) {
-        showToast(`Error drafting: ${err.message}`);
-        if (btnEl) { btnEl.disabled = false; btnEl.innerHTML = '<span>Draft Tailored Pitch →</span>'; }
+        showToast(`Error: ${err.message}`);
+        if (btnEl) {
+          btnEl.disabled = false;
+          btnEl.innerHTML = isQualified ? '<span>Draft Tailored Pitch →</span>' : '<span>Hold in Manual Review</span>';
+        }
       }
     }
 
@@ -4159,6 +4391,91 @@ HTML_PAGE = """<!DOCTYPE html>
       }
     }
 
+    const DEFAULT_OUTREACHIQ_FEATURES = [
+      {
+        id: "feat_rag_recon",
+        name: "Autonomous RAG Market Recon",
+        headline: "Real-Time Company & Leadership Intelligence",
+        description: "Scrapes DuckDuckGo live web search to verify executive leadership, recent funding milestones, and product announcements before outreach.",
+        target_trigger: "Companies scaling AI infrastructure, launching hardware, or expanding leadership teams.",
+        pitch_angle: "Cite verified public news with 100% accuracy to establish instant executive credibility."
+      },
+      {
+        id: "feat_direct_email",
+        name: "1-Click Direct Email Dispatch",
+        headline: "Native Gmail & Mailto Workflow Without API Keys",
+        description: "Instant handoff to Gmail Compose or local mail client with pre-filled verified prospect addresses, tailored subject lines, and formatted copy.",
+        target_trigger: "High-velocity sales teams, founders, and SDRs tired of SMTP setup hurdles and deliverability penalties.",
+        pitch_angle: "Empower your team to review and dispatch outreach in 1-click directly from their authentic inbox with high deliverability."
+      },
+      {
+        id: "feat_crm_state_machine",
+        name: "Finite State Pipeline Governance",
+        headline: "Zero-Loss Lead Progression & Compliance Tracking",
+        description: "Strict state transitions (Discovered -> Researched -> Drafted -> Approved -> In Sequence -> Converted) preventing duplicate touches.",
+        target_trigger: "Enterprise teams losing track of prospect touchpoints or requiring strict human authorization before sending.",
+        pitch_angle: "Gain total audit transparency with an immutable reasoning trail and mandatory human authorization checkpoints for every touch."
+      },
+      {
+        id: "feat_cadence_sequencer",
+        name: "Multi-Touch Cadence Sequencer",
+        headline: "Omnichannel Email & LinkedIn Cadence Scheduling",
+        description: "Orchestrates multi-day follow-up touches (Observation, Light Engagement, Case Study Proof, Polite Breakup) with adaptive delay controls.",
+        target_trigger: "B2B SaaS companies with multi-stakeholder deals requiring persistent, respectful multi-week follow-up.",
+        pitch_angle: "Keep prospects engaged across 4 progressive touches without manual tracking."
+      }
+    ];
+
+    const LEGACY_OUTREACHIQ_FEATURE_IDS = new Set([
+      "feat_rag_recon",
+      "feat_direct_email",
+      "feat_crm_state_machine",
+      "feat_pipeline_governance",
+      "feat_cadence_sequencer"
+    ]);
+
+    const LEGACY_OUTREACHIQ_FEATURE_NAMES = new Set([
+      "autonomous rag market recon",
+      "1-click direct email dispatch",
+      "finite state pipeline governance",
+      "multi-touch cadence sequencer",
+      "ai company reconnaissance",
+      "autonomous email dispatch",
+      "pipeline governance",
+      "crm state machine",
+      "multistep cadence engine"
+    ]);
+
+    function _isLegacyOutreachIQFeature(feat) {
+      if (!feat || typeof feat !== 'object') return false;
+      const fid = String(feat.id || '').trim().toLowerCase();
+      const fname = String(feat.name || '').trim().toLowerCase();
+      if (LEGACY_OUTREACHIQ_FEATURE_NAMES.has(fname)) return true;
+      if (LEGACY_OUTREACHIQ_FEATURE_IDS.has(fid)) {
+        const body = [feat.name, feat.headline, feat.description, feat.target_trigger, feat.pitch_angle]
+          .map(x => String(x || '').toLowerCase()).join(' ');
+        if (!fname || /(duckduckgo|gmail compose|mailto|smtp|finite state|multi-touch cadence|multistep cadence|outreachiq|touch approval queue)/.test(body)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function _isDefaultOutreachIQData(data) {
+      const d = data || {};
+      const pname = String(d.product_name || '').trim().toLowerCase();
+      const desc = String(d.what_it_does || d.product_description || '').trim().toLowerCase();
+      const hasIcp = [
+        d.problems_solved, d.ideal_customer_profile, d.target_industries,
+        d.target_geography, d.target_company_size, d.target_buyer_roles, d.relevant_keywords
+      ].some(v => String(v || '').trim().length > 0);
+      return !(
+        (pname && pname !== 'outreachiq') ||
+        (desc && !desc.includes('researches enterprise leads and drafts')) ||
+        hasIcp
+      );
+    }
+
     async function loadSettings() {
       try {
         const res = await fetch('/api/settings');
@@ -4168,52 +4485,45 @@ HTML_PAGE = """<!DOCTYPE html>
         document.getElementById('setting-sender-name').value = data.sender_name || '';
         document.getElementById('setting-company-name').value = data.company_name || '';
         document.getElementById('setting-calendly').value = data.calendly_link || '';
+        if (document.getElementById('setting-problems-solved')) document.getElementById('setting-problems-solved').value = data.problems_solved || '';
+        if (document.getElementById('setting-icp')) document.getElementById('setting-icp').value = data.ideal_customer_profile || '';
+        if (document.getElementById('setting-target-industries')) document.getElementById('setting-target-industries').value = data.target_industries || '';
+        if (document.getElementById('setting-target-geography')) document.getElementById('setting-target-geography').value = data.target_geography || '';
+        if (document.getElementById('setting-target-company-size')) document.getElementById('setting-target-company-size').value = data.target_company_size || '';
+        if (document.getElementById('setting-target-buyer-roles')) document.getElementById('setting-target-buyer-roles').value = data.target_buyer_roles || '';
+        if (document.getElementById('setting-relevant-keywords')) document.getElementById('setting-relevant-keywords').value = data.relevant_keywords || '';
+        if (document.getElementById('setting-excluded-entities')) document.getElementById('setting-excluded-entities').value = data.excluded_entities || '';
+        if (document.getElementById('setting-min-fit-score')) document.getElementById('setting-min-fit-score').value = data.min_fit_score || '60';
         const nvInput = document.getElementById('setting-nvidia-key');
         const gmInput = document.getElementById('setting-gemini-key');
-        if (nvInput) nvInput.placeholder = data.has_nvidia_key ? '•••••••• Saved (enter new key to replace)' : 'nvapi-... (Recommended for Llama-3.3-70B)';
+        if (nvInput) nvInput.placeholder = data.has_nvidia_key ? '•••••••• Saved (enter new key to replace)' : 'nvapi-... (Recommended — NVIDIA NIM)';
         if (gmInput) gmInput.placeholder = data.has_gemini_key ? '•••••••• Saved (enter new key to replace)' : 'AIza... (Best for strict JSON parsing)';
 
+        const isDefaultProd = (typeof data.is_default_product === 'boolean') ? data.is_default_product : _isDefaultOutreachIQData(data);
         let parsedFeatures = data.product_features;
+        let hasParsedList = Array.isArray(parsedFeatures);
         if (typeof parsedFeatures === 'string') {
-          try { parsedFeatures = JSON.parse(parsedFeatures); } catch (e) { parsedFeatures = []; }
-        }
-        if (parsedFeatures && Array.isArray(parsedFeatures) && parsedFeatures.length > 0) {
-          productFeaturesList = parsedFeatures;
-        } else {
-          productFeaturesList = [
-            {
-              id: "feat_rag_recon",
-              name: "Autonomous RAG Market Recon",
-              headline: "Real-Time Company & Leadership Intelligence",
-              description: "Scrapes DuckDuckGo live web search to verify executive leadership, recent funding milestones, and product announcements before outreach.",
-              target_trigger: "Companies scaling AI infrastructure, launching hardware, or expanding leadership teams.",
-              pitch_angle: "Cite verified public news with 100% accuracy to establish instant executive credibility."
-            },
-            {
-              id: "feat_direct_email",
-              name: "1-Click Direct Email Dispatch",
-              headline: "Native Gmail & Mailto Workflow Without API Keys",
-              description: "One-click native mailto & Gmail compose links generated immediately below drafted copy for instantaneous human review & send.",
-              target_trigger: "High-volume sales teams seeking frictionless email dispatch without complex SMTP relay or API tokens.",
-              pitch_angle: "Eliminate API setup friction and review/send high-impact emails straight from your browser."
-            },
-            {
-              id: "feat_pipeline_governance",
-              name: "Finite State Pipeline Governance",
-              headline: "Zero-Loss Lead Progression & Compliance Tracking",
-              description: "Strict 4-stage deterministic finite state machine (NEW -> AWAITING_APPROVAL -> IN_SEQUENCE -> RESPONDED/ESCALATED) ensuring no lead slips through cracks.",
-              target_trigger: "Enterprises concerned about rogue autonomous email spam and pipeline auditability.",
-              pitch_angle: "Ensure 100% human-in-the-loop compliance with mathematical pipeline guarantees."
-            },
-            {
-              id: "feat_cadence_sequencer",
-              name: "Multi-Touch Cadence Sequencer",
-              headline: "Omnichannel Email & LinkedIn Cadence Scheduling",
-              description: "Dynamic 4-touch cadence (Opening Value -> Contextual Case Study -> Value Validation -> Breakaway Soft Close) with auto-advancing delays.",
-              target_trigger: "B2B sales teams struggling with follow-up consistency and personalized outreach workflows.",
-              pitch_angle: "Maintain consistent, value-driven multi-touch follow-up cadences tailored to prospect context."
+          const trimmed = parsedFeatures.trim();
+          if (trimmed) {
+            try {
+              const dec = JSON.parse(trimmed);
+              if (Array.isArray(dec)) {
+                parsedFeatures = dec;
+                hasParsedList = true;
+              }
+            } catch (e) {
+              parsedFeatures = [];
+              hasParsedList = false;
             }
-          ];
+          }
+        }
+        if (hasParsedList) {
+          // Preserve intentional empty lists and filter untouched OutreachIQ legacy defaults on custom products
+          productFeaturesList = isDefaultProd
+            ? parsedFeatures
+            : parsedFeatures.filter(f => !_isLegacyOutreachIQFeature(f));
+        } else {
+          productFeaturesList = isDefaultProd ? DEFAULT_OUTREACHIQ_FEATURES.map(f => ({ ...f })) : [];
         }
 
         renderFeaturesBuilder();
@@ -4225,10 +4535,18 @@ HTML_PAGE = """<!DOCTYPE html>
 
     function updateSettingsPreview() {
       const prod = document.getElementById('setting-product-name').value.trim() || '[Product name]';
+      const what = document.getElementById('setting-what-it-does')?.value.trim() || '';
       const sender = document.getElementById('setting-sender-name').value.trim() || '[Sender name]';
       const comp = document.getElementById('setting-company-name').value.trim() || '[Company name]';
       const cal = document.getElementById('setting-calendly').value.trim() || 'https://cal.com/meeting';
-      
+
+      if (!_isDefaultOutreachIQData({ product_name: document.getElementById('setting-product-name').value, what_it_does: what })) {
+        if (Array.isArray(productFeaturesList) && productFeaturesList.length > 0 && productFeaturesList.every(_isLegacyOutreachIQFeature)) {
+          productFeaturesList = [];
+          renderFeaturesBuilder();
+        }
+      }
+
       const preview = `Best regards,<br><strong>${escapeHtml(sender)}</strong><br>${escapeHtml(comp)} | ${escapeHtml(prod)}<br><a href="${escapeHtml(cal)}" target="_blank" style="color:var(--accent);">${escapeHtml(cal)}</a>`;
       document.getElementById('settings-signature-preview').innerHTML = preview;
     }
@@ -4236,12 +4554,40 @@ HTML_PAGE = """<!DOCTYPE html>
     async function saveSettings(silent = false) {
       if (!silent) SoundFX.playClick();
       try {
-        const payload = {
+        const draftForm = {
           product_name: document.getElementById('setting-product-name').value.trim(),
           what_it_does: document.getElementById('setting-what-it-does').value.trim(),
+          problems_solved: (document.getElementById('setting-problems-solved')?.value || '').trim(),
+          ideal_customer_profile: (document.getElementById('setting-icp')?.value || '').trim(),
+          target_industries: (document.getElementById('setting-target-industries')?.value || '').trim(),
+          target_geography: (document.getElementById('setting-target-geography')?.value || '').trim(),
+          target_company_size: (document.getElementById('setting-target-company-size')?.value || '').trim(),
+          target_buyer_roles: (document.getElementById('setting-target-buyer-roles')?.value || '').trim(),
+          relevant_keywords: (document.getElementById('setting-relevant-keywords')?.value || '').trim(),
+        };
+        if (!_isDefaultOutreachIQData(draftForm) && Array.isArray(productFeaturesList)) {
+          const cleaned = productFeaturesList.filter(f => !_isLegacyOutreachIQFeature(f));
+          if (cleaned.length !== productFeaturesList.length) {
+            productFeaturesList = cleaned;
+            renderFeaturesBuilder();
+          }
+        }
+        const payload = {
+          product_name: draftForm.product_name,
+          what_it_does: draftForm.what_it_does,
+          product_description: draftForm.what_it_does,
           sender_name: document.getElementById('setting-sender-name').value.trim(),
           company_name: document.getElementById('setting-company-name').value.trim(),
           calendly_link: document.getElementById('setting-calendly').value.trim(),
+          problems_solved: draftForm.problems_solved,
+          ideal_customer_profile: draftForm.ideal_customer_profile,
+          target_industries: draftForm.target_industries,
+          target_geography: draftForm.target_geography,
+          target_company_size: draftForm.target_company_size,
+          target_buyer_roles: draftForm.target_buyer_roles,
+          relevant_keywords: draftForm.relevant_keywords,
+          excluded_entities: (document.getElementById('setting-excluded-entities')?.value || '').trim(),
+          min_fit_score: (document.getElementById('setting-min-fit-score')?.value || '60').trim(),
           product_features: productFeaturesList
         };
         const nvVal = (document.getElementById('setting-nvidia-key')?.value || '').trim();
@@ -4249,17 +4595,39 @@ HTML_PAGE = """<!DOCTYPE html>
         if (nvVal) payload.nvidia_api_key = nvVal;
         if (gmVal) payload.gemini_api_key = gmVal;
 
-        const res = await fetch('/api/settings', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload)
-        });
-        const data = await res.json();
-        if (!res.ok || data.status !== 'ok') {
-          throw new Error(data.error || 'Failed to save settings');
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 15000);
+        let res;
+        try {
+          res = await fetch('/api/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+            signal: ctrl.signal
+          });
+        } finally {
+          clearTimeout(tid);
         }
-        if (nvVal) document.getElementById('setting-nvidia-key').value = '';
-        if (gmVal) document.getElementById('setting-gemini-key').value = '';
+        const rawText = await res.text();
+        let data = {};
+        if (rawText) {
+          try { data = JSON.parse(rawText); } catch (parseErr) {
+            throw new Error(`HTTP ${res.status}: ${rawText.slice(0, 140)}`);
+          }
+        }
+        if (!res.ok || data.status !== 'ok') {
+          throw new Error(data.error || `Failed to save settings (HTTP ${res.status})`);
+        }
+        if (nvVal) {
+          const nvEl = document.getElementById('setting-nvidia-key');
+          nvEl.value = '';
+          nvEl.placeholder = '•••••••• Saved (enter new key to replace)';
+        }
+        if (gmVal) {
+          const gmEl = document.getElementById('setting-gemini-key');
+          gmEl.value = '';
+          gmEl.placeholder = '•••••••• Saved (enter new key to replace)';
+        }
         await checkHealth();
         if (!silent) {
           SoundFX.playSuccess();
@@ -4270,7 +4638,13 @@ HTML_PAGE = """<!DOCTYPE html>
         }
         return true;
       } catch (err) {
-        showToast('Error saving settings: ' + err.message);
+        let msg = (err && err.message) ? err.message : 'Unknown error';
+        if (err && err.name === 'AbortError') {
+          msg = 'Request timed out after 15s waiting for /api/settings.';
+        } else if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+          msg = 'Cannot reach backend /api/settings (server stopped or unreachable). Start `python3 main.py --web` and reload.';
+        }
+        showToast('Error saving settings: ' + msg);
         return false;
       }
     }
@@ -4311,8 +4685,219 @@ HTML_PAGE = """<!DOCTYPE html>
       runCompanyDiscovery();
     }
 
+    let _autoDiscoveryAbort = null;
+
+    async function runAutonomousProspectDiscovery() {
+      SoundFX.playClick();
+      if (_autoDiscoveryAbort) {
+        try { _autoDiscoveryAbort.abort('superseded'); } catch (_) {}
+      }
+      const ctrl = new AbortController();
+      _autoDiscoveryAbort = ctrl;
+      const limitInput = document.getElementById('autonomous-discover-limit');
+      // Blank field = no candidate limit (null). An explicit number is honoured exactly as typed.
+      const rawLimit = limitInput ? String(limitInput.value || '').trim() : '';
+      const parsedLimit = rawLimit === '' ? NaN : parseInt(rawLimit, 10);
+      const limit = Number.isFinite(parsedLimit) ? Math.max(1, parsedLimit) : null;
+      const limitLabel = limit === null ? 'all companies' : limit;
+      const progressBox = document.getElementById('discovery-progress');
+      const resultsBox = document.getElementById('discovery-results');
+      const stageText = document.getElementById('discovery-stage-text');
+      const substageText = document.getElementById('discovery-substage-text');
+
+      stageText.innerText = `Autonomous Product-Driven Discovery (${limitLabel})...`;
+      substageText.innerText = '1. Product ICP Queries ➔ 2. Company & Role Verification ➔ 3. Buyer-Fit Scoring ➔ 4. Safe Awaiting-Approval Drafting';
+      progressBox.style.display = 'block';
+      resultsBox.style.display = 'none';
+
+      // NOTE: aborting this fetch only stops the browser from waiting. The server-side run is
+      // NOT cancelled and keeps executing; use "Review Runs" to read its results afterwards.
+      const timeoutId = setTimeout(() => {
+        try { ctrl.abort('timeout'); } catch (_) {}
+      }, 120000);
+
+      try {
+        const res = await fetch('/api/autonomous-discover', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ limit }),
+          signal: ctrl.signal
+        });
+        const data = await res.json();
+        if (ctrl.signal.aborted) return;
+        if (res.status === 409 || data.error_code === 'DISCOVERY_ALREADY_RUNNING') {
+          progressBox.style.display = 'none';
+          resultsBox.style.display = 'block';
+          resultsBox.innerHTML = `<div class="error-box">A discovery run is already in progress in this app. Wait for it to finish, then click "Review Runs" to see its results.</div>`;
+          return;
+        }
+        progressBox.style.display = 'none';
+        if (!res.ok || data.status === 'error') {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        renderAutonomousDiscoveryResults(data);
+        await loadLeads();
+        await loadHomeKpis();
+        SoundFX.playSuccess();
+        showToast(`Autonomous discovery completed: ${(data.summary || {}).qualified_added || 0} qualified prospect(s) drafted.`);
+      } catch (err) {
+        if (ctrl.signal.reason === 'superseded') return;
+        progressBox.style.display = 'none';
+        resultsBox.style.display = 'block';
+        const msg = ctrl.signal.reason === 'timeout'
+          ? 'Stopped waiting after 120s. The run continues on the server (browser abort does not cancel it) — click "Review Runs" later to see its results.'
+          : (err && err.message ? err.message : 'Unknown discovery error');
+        resultsBox.innerHTML = `<div class="error-box">Autonomous discovery error: ${escapeHtml(msg)}</div>`;
+      } finally {
+        clearTimeout(timeoutId);
+        if (_autoDiscoveryAbort === ctrl) _autoDiscoveryAbort = null;
+      }
+    }
+
+    async function loadAutonomousDiscoveryReview(runId = '') {
+      SoundFX.playClick();
+      const resultsBox = document.getElementById('discovery-results');
+      try {
+        const url = runId ? `/api/discovery-runs?run_id=${encodeURIComponent(runId)}` : '/api/discovery-runs';
+        const res = await fetch(url);
+        const data = await res.json();
+        if (!data.run) {
+          resultsBox.style.display = 'block';
+          resultsBox.innerHTML = `<div class="panel-box"><p style="font-size:13px; color:var(--text-muted);">No autonomous discovery runs recorded yet. Click "🎯 Autonomous Product Discovery" above to run one.</p></div>`;
+          return;
+        }
+        renderAutonomousDiscoveryResults(data);
+      } catch (err) {
+        resultsBox.style.display = 'block';
+        resultsBox.innerHTML = `<div class="error-box">Error loading discovery review: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+
+    function renderAutonomousDiscoveryResults(data) {
+      const box = document.getElementById('discovery-results');
+      box.style.display = 'block';
+      const run = data.run || data;
+      const summary = data.summary || {
+        search_results_retrieved: run.search_results_retrieved || 0,
+        unique_companies_discovered: run.unique_companies_discovered || run.companies_discovered || 0,
+        companies_researched: run.companies_researched || run.companies_discovered || 0,
+        companies_discovered: run.companies_discovered || 0,
+        decision_makers_identified: run.decision_makers_identified || 0,
+        qualified_added: run.qualified_added || 0,
+        manual_review_count: run.manual_review_count || 0,
+        rejected_count: run.rejected_count || 0,
+        duplicates_skipped: run.duplicates_skipped || 0,
+        drafts_created: run.drafts_created || 0
+      };
+      const qualified = data.qualified || [];
+      const manualReview = data.manual_review || [];
+      const rejected = data.rejected || [];
+      const duplicates = data.duplicates || [];
+
+      const renderCandList = (items, badgeStyle, allowPromote = false) => {
+        if (!items.length) return `<div style="font-size:12px; color:var(--text-muted); padding:6px 0;">None</div>`;
+        return items.map(c => {
+          const urls = (c.source_urls || []).slice(0, 3).map(u => `<a href="${escapeHtml(u)}" target="_blank" style="color:var(--brand-teal); font-size:11px; margin-right:10px;">🔗 Source</a>`).join('');
+          const evObj = c.evidence || {};
+          const emailDisp = (c.email_status === 'VALID' && c.email) ? c.email : 'NOT_PROVIDED';
+          const compFit = c.company_fit_score ?? c.fit_score ?? 0;
+          const buyerFit = c.decision_maker_fit_score ?? 0;
+          const overallFit = c.overall_qualification_score ?? c.fit_score ?? 0;
+          const leadBtn = c.lead_id ? `<button class="btn-secondary" style="font-size:11px; padding:4px 10px;" onclick="selectLead(${c.lead_id})">Inspect Lead &amp; Draft #${c.lead_id} →</button>` : '';
+          const promoteBtn = (allowPromote && c.id && c.prospect_name) ? `<button class="btn-primary" style="font-size:11px; padding:4px 10px;" onclick="promoteReviewCandidate(${c.id}, this)">Promote &amp; Draft →</button>` : '';
+          return `
+            <div style="background:#fff; border:1px solid var(--border-hairline); border-radius:var(--radius-md); padding:12px; margin-top:8px;">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+                <div>
+                  <strong style="font-size:13.5px; color:var(--color-ink);">${escapeHtml(c.prospect_name || '(No Decision-Maker Verified)')}</strong>
+                  ${c.prospect_role ? `<span style="color:var(--text-muted); font-size:12px;"> • ${escapeHtml(c.prospect_role)}</span>` : ''}
+                  <span style="font-size:12px; font-weight:600; color:var(--brand-teal);"> @ ${escapeHtml(c.company_name || '')}</span>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                  <span class="badge" style="background:var(--surface-deep); color:var(--color-ink);">Co: ${compFit}/100</span>
+                  <span class="badge" style="background:var(--surface-deep); color:var(--color-ink);">Buyer: ${buyerFit}/100</span>
+                  <span class="badge" style="${badgeStyle}">Overall: ${overallFit}/100</span>
+                  <span style="font-size:11px; font-family:var(--font-mono); color:var(--text-muted);">Email: ${escapeHtml(emailDisp)}</span>
+                </div>
+              </div>
+              <div style="font-size:12px; color:var(--text-secondary); margin-top:6px; line-height:1.45;">${escapeHtml(c.decision_reason || evObj.explanation || '')}</div>
+              <div style="margin-top:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                <div>${urls}</div>
+                <div style="display:flex; gap:6px;">${leadBtn}${promoteBtn}</div>
+              </div>
+            </div>
+          `;
+        }).join('');
+      };
+
+      box.innerHTML = `
+        <div class="panel-box" style="margin-bottom:14px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+            <div>
+              <strong style="font-size:15px;">🎯 Autonomous Product Discovery Report</strong>
+              <span style="font-family:var(--font-mono); font-size:11px; color:var(--text-muted); margin-left:8px;">${escapeHtml(run.run_id || '')}</span>
+            </div>
+            <span class="badge badge-ESCALATED">${escapeHtml(run.status || 'COMPLETED')}</span>
+          </div>
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(115px, 1fr)); gap:8px; font-size:12px; background:var(--surface-deep); padding:10px; border-radius:var(--radius-md); border:1px solid var(--border-hairline);">
+            <div><strong style="display:block; font-size:16px;">${summary.search_results_retrieved ?? 0}</strong>Search Hits</div>
+            <div><strong style="display:block; font-size:16px;">${summary.unique_companies_discovered ?? summary.companies_discovered}</strong>Unique Companies</div>
+            <div><strong style="display:block; font-size:16px;">${summary.companies_researched ?? summary.companies_discovered}</strong>Researched</div>
+            <div><strong style="display:block; font-size:16px;">${summary.decision_makers_identified}</strong>Decision-Makers</div>
+            <div><strong style="display:block; font-size:16px; color:#15803d;">${summary.qualified_added}</strong>Qualified</div>
+            <div><strong style="display:block; font-size:16px; color:#b45309;">${summary.manual_review_count}</strong>Manual Review</div>
+            <div><strong style="display:block; font-size:16px; color:#b91c1c;">${summary.rejected_count}</strong>Rejected</div>
+            <div><strong style="display:block; font-size:16px;">${summary.duplicates_skipped}</strong>Duplicates Skipped</div>
+            <div><strong style="display:block; font-size:16px;">${summary.drafts_created}</strong>Drafts Pending</div>
+          </div>
+        </div>
+        <div class="panel-box" style="margin-bottom:12px;">
+          <strong style="font-size:13.5px; color:#15803d;">✅ Verified &amp; Qualified Prospects (Drafts Held Awaiting Approval)</strong>
+          ${renderCandList(qualified, 'background:#dcfce7; color:#15803d;')}
+        </div>
+        <div class="panel-box" style="margin-bottom:12px;">
+          <strong style="font-size:13.5px; color:#b45309;">⚠️ Manual Review Required (Not Auto-Qualified)</strong>
+          ${renderCandList(manualReview, 'background:#fef3c7; color:#92400e;', true)}
+        </div>
+        <div class="panel-box" style="margin-bottom:12px;">
+          <strong style="font-size:13.5px; color:#b91c1c;">⛔ Rejected Candidates &amp; Reasons</strong>
+          ${renderCandList(rejected, 'background:#fee2e2; color:#991b1b;')}
+        </div>
+        ${duplicates.length ? `<div class="panel-box"><strong style="font-size:13.5px;">🔁 Duplicates Skipped (History Preserved)</strong>${renderCandList(duplicates, 'background:var(--surface-deep); color:var(--text-muted);')}</div>` : ''}
+      `;
+    }
+
+    async function promoteReviewCandidate(candidateId, btnEl) {
+      if (btnEl) { btnEl.disabled = true; btnEl.innerText = 'Promoting...'; }
+      try {
+        const res = await fetch('/api/promote-candidate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ candidate_id: candidateId })
+        });
+        const data = await res.json();
+        if (!res.ok || !data.lead_id) {
+          throw new Error(data.error || 'Could not promote candidate');
+        }
+        SoundFX.playSuccess();
+        showToast(`Promoted prospect to Lead #${data.lead_id} (Draft Awaiting Approval)`);
+        await loadLeads();
+        await selectLead(data.lead_id);
+      } catch (err) {
+        showToast('Promote error: ' + err.message);
+        if (btnEl) { btnEl.disabled = false; btnEl.innerText = 'Promote & Draft →'; }
+      }
+    }
+
+    let _companyDiscoveryAbort = null;
+
     async function runCompanyDiscovery() {
       SoundFX.playClick();
+      if (_companyDiscoveryAbort) {
+        try { _companyDiscoveryAbort.abort('superseded'); } catch (_) {}
+      }
+      const ctrl = new AbortController();
+      _companyDiscoveryAbort = ctrl;
       const input = document.getElementById('discovery-company-input');
       const company = input.value.trim();
       if (!company) { alert('Please enter a company name.'); return; }
@@ -4330,21 +4915,37 @@ HTML_PAGE = """<!DOCTYPE html>
       progressBox.style.display = 'block';
       resultsBox.style.display = 'none';
 
+      const timeoutId = setTimeout(() => {
+        try { ctrl.abort('timeout'); } catch (_) {}
+      }, 65000);
+
       try {
         const res = await fetch('/api/discover', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ company, mode })
+          body: JSON.stringify({ company, mode }),
+          signal: ctrl.signal
         });
         const data = await res.json();
+        if (ctrl.signal.aborted) return;
         progressBox.style.display = 'none';
+        if (!res.ok || data.status === 'error') {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
         latestDiscoveryData = data;
         renderDiscoveryResults(data);
         SoundFX.playReceive();
       } catch (err) {
+        if (ctrl.signal.reason === 'superseded') return;
         progressBox.style.display = 'none';
         resultsBox.style.display = 'block';
-        resultsBox.innerHTML = `<div class="error-box">Error during discovery: ${err.message}</div>`;
+        const msg = ctrl.signal.reason === 'timeout'
+          ? `Company discovery timed out after 65s for "${company}". Try again or enable Local Fast Mode.`
+          : (err && err.message ? err.message : 'Unknown error');
+        resultsBox.innerHTML = `<div class="error-box">Error during discovery: ${escapeHtml(msg)}</div>`;
+      } finally {
+        clearTimeout(timeoutId);
+        if (_companyDiscoveryAbort === ctrl) _companyDiscoveryAbort = null;
       }
     }
 
@@ -4384,15 +4985,24 @@ HTML_PAGE = """<!DOCTYPE html>
         return;
       }
 
+      const prov = data.source_provenance || {};
+      const isOfflineCatalog = Boolean(data.is_offline_fallback || data.data_source === 'VERIFIED_RESEARCH');
+      const sourceLabel = isOfflineCatalog
+        ? (data.is_offline_fallback ? 'OFFLINE CATALOG FALLBACK' : 'VERIFIED REFERENCE CATALOG')
+        : (prov.fetched_webpages > 0 ? 'LIVE SEARCH + WEBPAGE EVIDENCE' : 'LIVE WEB SEARCH');
+      const provDetail = isOfflineCatalog
+        ? 'Source: Pre-verified reference dataset (offline fallback)'
+        : `Snippets: ${prov.live_search_snippets || 0} • Webpages fetched: ${prov.fetched_webpages || 0} • LLM synthesis: ${prov.llm_analysis_used ? 'Yes' : 'Fallback/Deterministic'}`;
+
       let html = '';
       html += `
         <div style="background:var(--surface-card); border:1px solid var(--border-hairline); padding:10px 14px; border-radius:var(--radius-md); margin-bottom:14px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
           <div style="display:flex; align-items:center; gap:8px;">
             <span class="status-indicator"></span>
-            <span style="font-weight:600; color:var(--text-primary); font-size:12.5px;">VERIFIED COMPANY RESEARCH</span>
+            <span style="font-weight:600; color:var(--text-primary); font-size:12.5px;">${sourceLabel}</span>
             <span style="font-size:11.5px; color:var(--text-muted); margin-left:6px;">Status: <strong>${data.search_status || 'SUCCESS'}</strong></span>
           </div>
-          <span style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">Timestamp: ${data.retrieval_timestamp || 'LIVE'}</span>
+          <span style="font-size:11px; color:var(--text-muted); font-family:var(--font-mono);">${provDetail} | ${data.retrieval_timestamp || 'LIVE'}</span>
         </div>
       `;
 
@@ -4400,12 +5010,12 @@ HTML_PAGE = """<!DOCTYPE html>
         <div class="panel-box">
           <div style="display:flex; justify-content:space-between; align-items:flex-start;">
             <div>
-              <h3 style="font-size:18px; font-weight:600; color:var(--text-primary);">${data.company_name}</h3>
-              <p style="margin-top:6px; font-size:13px; color:var(--text-secondary); line-height:1.6;">${data.company_overview}</p>
+              <h3 style="font-size:18px; font-weight:600; color:var(--text-primary);">${escapeHtml(data.company_name)}</h3>
+              <p style="margin-top:6px; font-size:13px; color:var(--text-secondary); line-height:1.6;">${escapeHtml(data.company_overview)}</p>
             </div>
-            <span class="badge badge-LIVE">VERIFIED RESEARCH</span>
+            <span class="badge ${isOfflineCatalog ? '' : 'badge-LIVE'}">${sourceLabel}</span>
           </div>
-          ${data.search_warning ? `<div class="warning-box" style="margin-top:12px;">Notice: ${data.search_warning}</div>` : ''}
+          ${data.search_warning ? `<div class="warning-box" style="margin-top:12px;">Notice: ${escapeHtml(data.search_warning)}</div>` : ''}
         </div>
       `;
 
@@ -4437,7 +5047,7 @@ HTML_PAGE = """<!DOCTYPE html>
           <div class="panel-box" style="border:1.5px solid var(--brand-teal); background:var(--brand-mint); padding:16px;">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
               <span class="carousel-slide-badge" style="background:#ffffff; color:var(--brand-teal); font-weight:700;">
-                ⚡ PRODUCT CAPABILITY FIT: ${ff.fit_score || 90}%
+                ⚡ PRODUCT CAPABILITY FIT: ${(ff.fit_score !== undefined && ff.fit_score !== null) ? ff.fit_score : 0}%
               </span>
               <span style="font-size:11.5px; font-weight:600; color:var(--brand-teal); font-family:var(--font-mono);">
                 RECOMMENDED OUTREACH ANGLE
@@ -4693,9 +5303,14 @@ HTML_PAGE = """<!DOCTYPE html>
 
         document.getElementById('dossier-body').innerHTML = dHtml;
 
-        // Direct Email & Touches
-        const recipientEmail = lead.email || ((lead.name || 'contact').toLowerCase().replace(/[^a-z0-9]+/g, '.') + '@' + (lead.company || 'company').toLowerCase().replace(/[^a-z0-9]+/g, '') + '.com');
-        const safeRecipient = escapeHtml(recipientEmail);
+        // Direct Email & Touches (never invent fake @company.com email addresses)
+        const rawEmail = (lead.email || '').trim();
+        const ev = (d.email_validation && typeof d.email_validation === 'object')
+          ? d.email_validation
+          : { status: rawEmail ? (/^[^\s@]+@[^\s@]+\.[A-Za-z]{2,}$/.test(rawEmail) ? 'VALID' : 'INVALID') : 'NOT_PROVIDED', email: rawEmail };
+        const hasValidEmail = ev.status === 'VALID' && Boolean(rawEmail);
+        const emailLabelText = hasValidEmail ? rawEmail : (ev.status === 'INVALID' ? `Invalid email (${rawEmail})` : 'Email not provided');
+        const safeRecipient = escapeHtml(emailLabelText);
         currentTouchesById = {};
 
         const topDirectBtn = document.getElementById('header-direct-email-btn');
@@ -4705,23 +5320,27 @@ HTML_PAGE = """<!DOCTYPE html>
           tHtml = '<p style="color:var(--text-muted); font-size:12.5px;">No touches drafted yet.</p>';
         } else {
           const latestTouch = touches[touches.length - 1];
-          const leadSub = latestTouch.subject || ('Thought regarding ' + lead.company);
+          const leadSub = latestTouch.subject || ('Introduction regarding ' + lead.company);
           const leadBody = latestTouch.content || '';
-          const encTo = encodeURIComponent(recipientEmail);
+          const encTo = encodeURIComponent(rawEmail);
           const encSub = encodeURIComponent(leadSub);
           const encBody = encodeURIComponent(leadBody);
           const topMailto = `mailto:${encTo}?subject=${encSub}&body=${encBody}`;
 
           if (topDirectBtn) {
-            topDirectBtn.href = topMailto;
-            topDirectBtn.style.display = 'inline-flex';
-            const topTxt = document.getElementById('header-direct-email-text');
-            if (topTxt) topTxt.innerText = `Direct email to ${recipientEmail}`;
+            if (hasValidEmail) {
+              topDirectBtn.href = topMailto;
+              topDirectBtn.style.display = 'inline-flex';
+              const topTxt = document.getElementById('header-direct-email-text');
+              if (topTxt) topTxt.innerText = `Direct email to ${rawEmail}`;
+            } else {
+              topDirectBtn.style.display = 'none';
+            }
           }
 
           touches.forEach(t => {
             const isAwaiting = t.status === 'AWAITING_APPROVAL';
-            const tSub = t.subject || ('Thought regarding ' + lead.company);
+            const tSub = t.subject || ('Introduction regarding ' + lead.company);
             const tBody = t.content || '';
             const tEncSub = encodeURIComponent(tSub);
             const tEncBody = encodeURIComponent(tBody);
@@ -4731,10 +5350,19 @@ HTML_PAGE = """<!DOCTYPE html>
             currentTouchesById[t.id] = {
               id: t.id,
               leadId: lead.id,
-              to: recipientEmail,
+              to: hasValidEmail ? rawEmail : '',
               subject: tSub,
               content: tBody
             };
+
+            const directSendBtns = hasValidEmail
+              ? `<a href="${tMailto}" class="btn-primary" style="height:28px; padding:0 10px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;" title="Send direct email to ${escapeHtml(rawEmail)}">
+                   <span>Direct email to ${escapeHtml(rawEmail)}</span>
+                 </a>
+                 <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:28px; padding:0 8px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;" title="Open compose in Gmail">
+                   <span>Gmail</span>
+                 </a>`
+              : `<span class="badge badge-AWAITING_APPROVAL">${escapeHtml(ev.status)}</span>`;
 
             tHtml += `
               <div class="email-preview-card ${isAwaiting ? 'awaiting-card' : ''}">
@@ -4747,13 +5375,7 @@ HTML_PAGE = """<!DOCTYPE html>
                       ${isAwaiting ? 'Draft - Awaiting Approval' : 'SENT (Simulated)'}
                     </span>
                     ${isAwaiting ? `<button class="btn-approve" onclick="approveTouch(${t.id}, false, this)">Approve &amp; Send</button>` : ''}
-                    <a href="${tMailto}" class="btn-primary" style="height:28px; padding:0 10px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;" title="Send direct email to ${safeRecipient}">
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
-                      <span>Direct email to ${safeRecipient}</span>
-                    </a>
-                    <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:28px; padding:0 8px; font-size:12px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;" title="Open compose in Gmail">
-                      <span>Gmail</span>
-                    </a>
+                    ${directSendBtns}
                   </div>
                 </div>
 
@@ -4761,7 +5383,7 @@ HTML_PAGE = """<!DOCTYPE html>
                   ${t.subject ? `<div><strong>Subject:</strong> <span>${escapeHtml(t.subject)}</span></div>` : ''}
                   <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
                     <div><strong>To:</strong> ${escapeHtml(lead.name)} &lt;<span style="color:var(--accent); font-weight:500;">${safeRecipient}</span>&gt;</div>
-                    <a href="${tMailto}" class="source-link" style="font-size:11.5px;">✉️ Compose in email app</a>
+                    ${hasValidEmail ? `<a href="${tMailto}" class="source-link" style="font-size:11.5px;">✉️ Compose in email app</a>` : ''}
                   </div>
                 </div>
 
@@ -4773,16 +5395,13 @@ HTML_PAGE = """<!DOCTYPE html>
 
                 <div style="margin-top:10px; padding:10px 12px; background:var(--surface-raised); border:1px solid var(--border-hairline); border-radius:var(--radius-md); display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                   <div style="display:flex; align-items:center; gap:6px; font-size:12px;">
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
-                    <span style="color:var(--text-secondary);">Direct dispatch: <strong style="color:var(--text-primary);">${safeRecipient}</strong></span>
+                    <span style="color:var(--text-secondary);">Recipient status: <strong style="color:var(--text-primary);">${safeRecipient}</strong></span>
                   </div>
                   <div style="display:flex; gap:6px; align-items:center;">
-                    <a href="${tMailto}" class="btn-primary" style="height:26px; padding:0 10px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">
-                      <span>Send via Mail app</span>
-                    </a>
-                    <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:26px; padding:0 8px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;">
-                      <span>Open Gmail</span>
-                    </a>
+                    ${hasValidEmail ? `
+                      <a href="${tMailto}" class="btn-primary" style="height:26px; padding:0 10px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;"><span>Send via Mail app</span></a>
+                      <a href="${tGmail}" target="_blank" class="btn-secondary" style="height:26px; padding:0 8px; font-size:11px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;"><span>Open Gmail</span></a>
+                    ` : ''}
                     <button class="btn-secondary" onclick="copyEmailBody(${t.id})" style="height:26px; padding:0 8px; font-size:11px; cursor:pointer;">
                       <span>Copy body</span>
                     </button>
@@ -5098,6 +5717,7 @@ HTML_PAGE = """<!DOCTYPE html>
       document.getElementById('lead-name').value = '';
       document.getElementById('lead-company').value = '';
       document.getElementById('lead-role').value = '';
+      if (document.getElementById('lead-email')) document.getElementById('lead-email').value = '';
       document.getElementById('lead-industry').value = '';
       document.getElementById('add-lead-modal').classList.add('open');
       setTimeout(() => document.getElementById('lead-name').focus(), 40);
@@ -5110,6 +5730,7 @@ HTML_PAGE = """<!DOCTYPE html>
       const name = document.getElementById('lead-name').value.trim();
       const company = document.getElementById('lead-company').value.trim();
       const role = document.getElementById('lead-role').value.trim();
+      const email = (document.getElementById('lead-email')?.value || '').trim();
       const industry = document.getElementById('lead-industry').value.trim();
       if (!name || !company) { showToast('Name and Company are required'); return; }
 
@@ -5136,7 +5757,7 @@ HTML_PAGE = """<!DOCTYPE html>
         const res = await fetch('/api/leads', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name, company, role, industry })
+          body: JSON.stringify({ name, company, role, email, industry })
         });
         const data = await res.json();
         if (!res.ok || data.status === 'error' || !data.lead_id) {
@@ -5354,19 +5975,28 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                 info = ollama.get_provider_info()
                 data = {
                     "ollama_connected": info["connected"],
+                    "llm_available": info["connected"],
+                    "search_independent": True,
                     "provider": info["provider"],
                     "ollama_model": info["model"],
-                    "ollama_base_url": ollama.base_url
+                    "ollama_base_url": ollama.base_url,
+                    "fallback_reason": ollama.last_fallback_reason,
                 }
                 self.send_json(data)
                 return
 
             elif path == "/api/settings":
+                from sales_agent.search.product_intelligence import is_default_outreachiq_product
+
                 settings = db.get_product_settings()
                 nv_key = settings.pop("nvidia_api_key", "")
                 gm_key = settings.pop("gemini_api_key", "")
+                fl_key = settings.pop("freellmapi_api_key", "")
                 settings["has_nvidia_key"] = bool(nv_key or ollama.nvidia_api_key)
                 settings["has_gemini_key"] = bool(gm_key or ollama.gemini_api_key)
+                settings["has_freellmapi_key"] = bool(fl_key or getattr(ollama, "freellmapi_api_key", ""))
+                settings["llm_provider"] = getattr(ollama, "provider", "auto")
+                settings["is_default_product"] = is_default_outreachiq_product(settings)
                 raw_feats = settings.get("product_features")
                 if isinstance(raw_feats, str):
                     try:
@@ -5397,6 +6027,13 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
             elif path == "/api/logs":
                 logs = db.get_decision_logs()
                 self.send_json(logs)
+                return
+
+            elif path == "/api/discovery-runs":
+                query = urllib.parse.parse_qs(parsed.query)
+                run_id = (query.get("run_id", [""])[0] or "").strip() or None
+                review_data = orchestrator.get_discovery_review(run_id=run_id)
+                self.send_json(review_data)
                 return
 
             elif path == "/api/kpis":
@@ -5461,39 +6098,79 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
 
         self.send_error(404)
 
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(length) if length > 0 else b"{}"
         try:
-            payload = json.loads(body.decode("utf-8"))
-        except Exception:
-            payload = {}
+            try:
+                length = max(0, int(self.headers.get("Content-Length", 0)))
+            except Exception:
+                length = 0
+            body = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                payload = json.loads(body.decode("utf-8"))
+            except Exception:
+                payload = {}
 
-        try:
             if path == "/api/settings":
+                if not isinstance(payload, dict):
+                    self.send_json({"status": "error", "error": "Invalid JSON settings payload."}, status=400)
+                    return
                 db.save_product_settings(payload)
                 ollama.configure_keys(
                     nvidia_api_key=payload.get("nvidia_api_key") if payload.get("nvidia_api_key") else None,
-                    gemini_api_key=payload.get("gemini_api_key") if payload.get("gemini_api_key") else None
+                    gemini_api_key=payload.get("gemini_api_key") if payload.get("gemini_api_key") else None,
+                    freellmapi_api_key=payload.get("freellmapi_api_key") if payload.get("freellmapi_api_key") else None,
+                    provider=payload.get("llm_provider") if payload.get("llm_provider") else None,
                 )
-                self.send_json({"status": "ok"})
+                info = ollama.get_provider_info()
+                self.send_json({
+                    "status": "ok",
+                    "has_nvidia_key": bool(ollama.nvidia_api_key),
+                    "has_gemini_key": bool(ollama.gemini_api_key),
+                    "has_freellmapi_key": bool(getattr(ollama, "freellmapi_api_key", "")),
+                    "provider": info.get("provider"),
+                })
                 return
 
             elif path == "/api/match-product":
-                category = payload.get("category", "all")
-                custom_company = payload.get("custom_company", "").strip()
+                safe_payload = payload if isinstance(payload, dict) else {}
+                category = str(safe_payload.get("category") or "all").strip() or "all"
+                custom_company = str(safe_payload.get("custom_company") or "").strip()
                 matched = orchestrator.match_companies_for_product(
                     category=category,
                     custom_companies=[custom_company] if custom_company else None
                 )
-                res_obj: Dict[str, Any] = {"status": "ok", "matches": matched}
+                diagnostics = getattr(orchestrator.discovery_engine, "last_match_diagnostics", {}) or {}
+                res_obj: Dict[str, Any] = {
+                    "status": "ok",
+                    "matches": matched,
+                    "diagnostics": diagnostics,
+                }
                 if not matched:
-                    res_obj["warning"] = (
-                        "Could not verify live matching buyer companies for your current product entry. "
-                        "Ensure internet access is available or add an NVIDIA NIM / Gemini API key in Product Settings for rapid market synthesis."
-                    )
+                    search_stat = diagnostics.get("search_status", "NO_RESULTS")
+                    if search_stat == "FAILED":
+                        res_obj["warning"] = (
+                            "Live web search failed or timed out while searching for matching companies. "
+                            "Zero unverified companies were invented."
+                        )
+                    elif diagnostics.get("timed_out"):
+                        res_obj["warning"] = (
+                            "Live product-market matching exceeded its time budget before qualifying companies. "
+                            "Please retry or scan a specific company directly."
+                        )
+                    else:
+                        res_obj["warning"] = (
+                            "Live web search found insufficient verified evidence of matching buyer companies for your current product entry. "
+                            "Try refining your product description or checking a specific target company above."
+                        )
                 self.send_json(res_obj)
                 return
 
@@ -5507,6 +6184,38 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                 self.send_json(discovery_res)
                 return
 
+            elif path == "/api/autonomous-discover":
+                # No default cap: an omitted/blank limit means "no candidate limit". Malformed
+                # input is a validation error, never a silent unlimited run.
+                limit_val, limit_err = validate_discovery_limit(payload.get("limit"))
+                if limit_err:
+                    self.send_json({"status": "error", "error": limit_err}, status=400)
+                    return
+                cat_val = (payload.get("category") or "").strip() or None
+                custom_cos = payload.get("custom_companies")
+                auto_res = orchestrator.run_autonomous_discovery(
+                    limit=limit_val,
+                    category=cat_val,
+                    custom_companies=custom_cos if isinstance(custom_cos, list) else None,
+                )
+                if auto_res.get("error_code") == "DISCOVERY_ALREADY_RUNNING":
+                    self.send_json(auto_res, status=409)
+                    return
+                self.send_json(auto_res)
+                return
+
+            elif path == "/api/promote-candidate":
+                cand_id = int(payload.get("candidate_id", 0) or 0)
+                if cand_id <= 0:
+                    self.send_json({"status": "error", "error": "Invalid candidate_id"}, status=400)
+                    return
+                try:
+                    prom = orchestrator.promote_manual_review_candidate(cand_id)
+                    self.send_json({"status": "ok", **prom})
+                except ValueError as ve:
+                    self.send_json({"status": "error", "error": str(ve)}, status=400)
+                return
+
             elif path == "/api/launch-prospect":
                 company = payload.get("company", "").strip()
                 name = payload.get("name", "").strip()
@@ -5515,12 +6224,17 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                     self.send_json({"status": "error", "error": "Company and name are required"}, status=400)
                     return
                 context = payload.get("context_dossier")
+                candidate_id = payload.get("candidate_id")
                 result = orchestrator.select_and_launch_prospect(
                     company=company,
                     prospect_name=name,
                     designation=designation,
-                    context_dossier=context
+                    context_dossier=context,
+                    candidate_id=candidate_id,
                 )
+                if result.get("blocked"):
+                    self.send_json(result, status=403)
+                    return
                 self.send_json(result)
                 return
 
@@ -5535,8 +6249,27 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                 if touch_id <= 0:
                     self.send_json({"status": "error", "error": "Invalid touch_id"}, status=400)
                     return
-                approved_touch = orchestrator.approve_and_send(touch_id)
-                self.send_json({"status": "ok", "touch": approved_touch})
+                try:
+                    approved_touch = orchestrator.approve_and_send(touch_id)
+                    self.send_json({"status": "ok", "touch": approved_touch})
+                except ValueError as ve:
+                    self.send_json({"status": "error", "error": str(ve)}, status=400)
+                return
+
+            elif path == "/api/lead-email":
+                lead_id = int(payload.get("lead_id", 0))
+                email = (payload.get("email") or "").strip()
+                if lead_id <= 0:
+                    self.send_json({"status": "error", "error": "Invalid lead_id"}, status=400)
+                    return
+                try:
+                    ev = orchestrator.update_lead_email(lead_id, email)
+                except ValueError as ve:
+                    from sales_agent.verification import validate_email_address
+                    ev = validate_email_address(email)
+                    self.send_json({"status": "error", "error": str(ve), "email_validation": ev}, status=400)
+                    return
+                self.send_json({"status": "ok", "email_validation": ev})
                 return
 
             elif path == "/api/leads":
@@ -5544,10 +6277,10 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                 company = payload.get("company", "").strip()
                 role = payload.get("role", "").strip()
                 industry = payload.get("industry", "").strip()
+                email = (payload.get("email") or "").strip()
                 if not name or not company:
                     self.send_json({"status": "error", "error": "Name and company are required"}, status=400)
                     return
-                email = payload.get("email") or f"{name.lower().replace(' ', '.')}@{company.lower().replace(' ', '')}.com"
 
                 result = orchestrator.onboard_and_launch_lead(
                     name=name,
@@ -5582,39 +6315,104 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                 msg = payload.get("message", "").strip()
                 parsed = parse_user_command(msg)
 
-                # Command 1: Specific named lead: "Research [Name] at [Company], [Role]"
+                if parsed["type"] == "autonomous_discovery":
+                    if parsed.get("error"):
+                        self.send_json({"reply": f"⚠️ {html.escape(parsed['error'])}"})
+                        return
+                    if parsed.get("review"):
+                        rev = orchestrator.get_discovery_review(run_id=parsed.get("run_id"))
+                        run_obj = rev.get("run")
+                        if not run_obj:
+                            if parsed.get("run_id"):
+                                reply_text = f"Discovery run <code>{html.escape(parsed['run_id'])}</code> was not found."
+                            else:
+                                reply_text = "No autonomous discovery runs found yet. Send <code>discover</code> to start product-driven prospecting."
+                        else:
+                            reply_text = (
+                                f"🎯 <strong>Discovery Run Review ({html.escape(run_obj['run_id'])})</strong><br>"
+                                f"Search Hits: {run_obj.get('search_results_retrieved', 0)} • "
+                                f"Unique Companies: {run_obj.get('unique_companies_discovered', run_obj['companies_discovered'])} • "
+                                f"Researched: {run_obj.get('companies_researched', run_obj['companies_discovered'])} • "
+                                f"Decision-Makers: {run_obj['decision_makers_identified']}<br>"
+                                f"Qualified: {run_obj['qualified_added']} • "
+                                f"Manual Review: {run_obj['manual_review_count']} • Rejected: {run_obj['rejected_count']} • "
+                                f"Duplicates Skipped: {run_obj['duplicates_skipped']}"
+                            )
+                        self.send_json({"reply": reply_text, "discovery_review": rev})
+                        return
+                    auto_res = orchestrator.run_autonomous_discovery(limit=parsed.get("limit"))
+                    if auto_res.get("error_code") == "DISCOVERY_ALREADY_RUNNING":
+                        self.send_json({"reply": (
+                            "⏳ An autonomous discovery run is already in progress. Wait for it to finish, "
+                            "then send <code>discover</code> again or <code>discover --review</code>."
+                        )})
+                        return
+                    sm = auto_res["summary"]
+                    q_lines = "".join(
+                        f"<li><strong>{html.escape(c['prospect_name'])}</strong> ({html.escape(c.get('prospect_role', ''))} @ {html.escape(c['company_name'])}) — "
+                        f"Co {c.get('company_fit_score', c['fit_score'])}/100 • Buyer {c.get('decision_maker_fit_score', 0)}/100 • Overall {c['fit_score']}/100 | "
+                        f"Email: {html.escape(c['email'] if c.get('email_status') == 'VALID' else 'NOT_PROVIDED')} | "
+                        f"<button onclick=\"selectLead({c['lead_id']})\" class='btn-action-sm'>Inspect Lead #{c['lead_id']}</button></li>"
+                        for c in auto_res.get("qualified", [])
+                    )
+                    reply_text = (
+                        f"🎯 <strong>Autonomous Discovery Complete (Run {html.escape(auto_res['run_id'])})</strong><br>"
+                        f"Search Results: {sm.get('search_results_retrieved', 0)} • "
+                        f"Unique Companies: {sm.get('unique_companies_discovered', sm['companies_discovered'])} • "
+                        f"Researched: {sm.get('companies_researched', sm['companies_discovered'])} • "
+                        f"Decision-Makers: {sm['decision_makers_identified']}<br>"
+                        f"Qualified Drafted: <strong>{sm['qualified_added']}</strong> • Manual Review: {sm['manual_review_count']} • "
+                        f"Rejected: {sm['rejected_count']} • Duplicates Skipped: {sm['duplicates_skipped']}<br>"
+                        + (f"<ul style='margin:8px 0 0 18px;'>{q_lines}</ul>" if q_lines else "")
+                    )
+                    self.send_json({"reply": reply_text, "autonomous_discovery": auto_res})
+                    return
+
+                # Command 1: Specific named lead: "Research [Name] at [Company], [Role]" or "[Name], [Company], [Role]"
                 if parsed["type"] == "named_lead":
                     p_name = parsed["name"]
                     p_comp = parsed["company"]
                     p_role = parsed["role"]
+                    p_email = parsed.get("email", "")
+                    p_ind = parsed.get("industry", "")
                     res = orchestrator.onboard_and_launch_lead(
                         name=p_name,
                         company=p_comp,
                         role=p_role,
-                        industry="Technology"
+                        email=p_email,
+                        industry=p_ind
                     )
-                    p_email = f"{p_name.lower().replace(' ', '.')}@{p_comp.lower().replace(' ', '')}.com"
+                    ev = res.get("email_validation") or {"status": "NOT_PROVIDED", "email": ""}
+                    has_valid_email = (ev.get("status") == "VALID" and bool(ev.get("email")))
                     t_subj = res['first_touch'].get('subject', '')
                     t_body = res['first_touch'].get('content', '')
                     t_evid = res['first_touch'].get('researched_evidence_used', '')
-                    mailto_chat = f"mailto:{p_email}?subject={urllib.parse.quote(t_subj)}&body={urllib.parse.quote(t_body)}"
-                    gmail_chat = f"https://mail.google.com/mail/?view=cm&fs=1&to={p_email}&su={urllib.parse.quote(t_subj)}&body={urllib.parse.quote(t_body)}"
+
+                    email_display = html.escape(ev.get("email")) if ev.get("email") else "Not provided"
+                    email_badge = f" <span class='badge badge-AWAITING_APPROVAL' style='font-size:10px;'>{html.escape(ev.get('status', 'NOT_PROVIDED'))}</span>"
+                    direct_btns = ""
+                    if has_valid_email:
+                        mailto_chat = f"mailto:{ev['email']}?subject={urllib.parse.quote(t_subj)}&body={urllib.parse.quote(t_body)}"
+                        gmail_chat = f"https://mail.google.com/mail/?view=cm&fs=1&to={ev['email']}&su={urllib.parse.quote(t_subj)}&body={urllib.parse.quote(t_body)}"
+                        direct_btns = (
+                            f"<a href='{html.escape(mailto_chat, quote=True)}' class='btn-primary' style='font-size:12px; height:28px; padding:0 12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;'>✉️ Direct email to {html.escape(ev['email'])}</a>"
+                            f"<a href='{html.escape(gmail_chat, quote=True)}' target='_blank' class='btn-secondary' style='font-size:12px; height:28px; padding:0 10px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;'>Open Gmail</a>"
+                        )
 
                     reply_text = (
                         f"✅ <strong>Researched {html.escape(p_name)} at {html.escape(p_comp)} (Lead #{res['lead_id']})</strong><br><br>"
                         f"<strong>Touch #1 Drafted (Status: Draft - Awaiting Approval):</strong><br>"
-                        f"<em>To:</em> <span style='color:var(--accent); font-weight:500;'>{html.escape(p_email)}</span><br>"
+                        f"<em>To:</em> <span style='color:var(--accent); font-weight:500;'>{email_display}</span>{email_badge}<br>"
                         f"<em>Subject:</em> {html.escape(t_subj)}<br>"
                         f"<pre style='background:#f5f0e0; border:1px solid #e5e5e5; color:#0a0a0a; padding:12px; border-radius:12px; margin:8px 0; white-space:pre-wrap;'>{html.escape(t_body)}</pre>"
                         f"<small style='color:var(--text-muted);'>Evidence: {html.escape(t_evid)}</small><br><br>"
                         f"<div style='display:flex; gap:8px; margin-bottom:10px; flex-wrap:wrap;'>"
-                        f"<a href='{html.escape(mailto_chat, quote=True)}' class='btn-primary' style='font-size:12px; height:28px; padding:0 12px; text-decoration:none; display:inline-flex; align-items:center; gap:5px;'>✉️ Direct email to {html.escape(p_email)}</a>"
-                        f"<a href='{html.escape(gmail_chat, quote=True)}' target='_blank' class='btn-secondary' style='font-size:12px; height:28px; padding:0 10px; text-decoration:none; display:inline-flex; align-items:center; gap:4px;'>Open Gmail</a>"
+                        f"{direct_btns}"
                         f"<button onclick=\"selectLead({res['lead_id']})\" class='btn-secondary' style='font-size:12px; height:28px; padding:0 12px; cursor:pointer;'>👉 Review in 'RAG Dossier &amp; Sequence' Tab</button>"
                         f"</div>"
                         f"👉 <em>Go to 'RAG Dossier &amp; Sequence' tab to review and click 'Approve &amp; Send'.</em>"
                     )
-                    self.send_json({"reply": reply_text, "lead_id": res["lead_id"]})
+                    self.send_json({"reply": reply_text, "lead_id": res["lead_id"], "email_validation": ev})
                     return
 
                 # Command 2: Company-only search: "Research [Company]" (e.g. "Research NVIDIA", "Research Google")

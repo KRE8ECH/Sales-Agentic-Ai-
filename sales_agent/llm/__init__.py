@@ -1,5 +1,5 @@
 """
-LLM interfaces for local Ollama models.
+LLM interfaces for NVIDIA NIM, FreeLLMAPI, Google Gemini, and local Ollama models.
 """
 from .ollama_client import OllamaClient
 
