@@ -1,44 +1,42 @@
 # SalesAgentic AI
 
-> **Autonomous Sales Engineering & Outbound GTM Engine**  
-> Factual DuckDuckGo RAG Reconnaissance &bull; Dynamic Feature-Fit Matching &bull; 1-Click Human-in-the-Loop Dispatch
+> **Autonomous B2B Sales Intelligence & Outreach Platform**  
+> Live Web RAG Reconnaissance &bull; Dynamic Product-to-Buyer Fit &bull; Mandatory Human Approval Gate
 
 ---
 
 ## The Problem
-Generic outbound automation is broken:
-1. **Mass Spray & Pray:** Teams send identical pitch decks to 5,000 leads, leading to spam flags and sub-3% reply rates.
-2. **AI Hallucinations:** Standard LLM cold email tools invent statistics, customer numbers, and fake product capabilities.
-3. **Feature Blindness:** Modern software products have dozens of capabilities, but outbound tools pitch only one generic message regardless of what the prospect actually needs.
+Generic outbound automation breaks down in three ways:
+1. **Mass Spray & Pray:** Teams send identical pitch templates to thousands of contacts without checking relevance or buyer fit.
+2. **AI Hallucinations:** Unconstrained LLM tools invent statistics, customer numbers, and unverified operational claims.
+3. **Feature Blindness:** Products solve distinct problems for different buyers, yet generic tools pitch one static message to every company.
 
 ---
 
 ## The SalesAgentic AI Solution
 
-### 1. Live DuckDuckGo RAG Reconnaissance
-- Discovers enterprise decision-makers in real-time.
-- Scrapes verified public press releases, earnings reports, and executive bios.
-- **Zero Hallucination Guarantee:** Messages reference only verified public facts with clickable source citations.
+### 1. Live Web RAG Reconnaissance
+- Discovers companies and public decision-makers from live search sources (DuckDuckGo, Bing/Google News RSS, and corporate lookups).
+- Fetches public pages safely (with SSRF protections) and ranks evidence chunks into a structured dossier.
+- **Source-Cited Research:** Messages reference verified facts with preserved clickable source URLs, or fall back to a neutral introduction when evidence is unavailable.
 
-### 2. Feature-to-Company Intelligence Matching
-- Instead of sending a one-size-fits-all pitch, SalesAgentic AI analyzes target announcements against your product's specific features:
-  - **NVIDIA:** Pitched *Autonomous RAG Recon* (solving rapid AI infrastructure scaling).
-  - **Microsoft:** Pitched *Multi-Touch Cadence Sequencer* (solving cross-department enterprise sales workflows).
-  - **Slack / Figma:** Pitched *Direct Gmail Instant Dispatch* (solving frictionless collaborative GTM).
-- **Result:** Increases executive reply rates up to 3.4x by pitching what they actually care about today.
+### 2. Product-Driven Buyer Matching & Qualification
+- Configure your product, ICP, target industries, geography, company size, buyer roles, excluded entities, minimum fit threshold, and capability pillars.
+- Evaluates discovered companies and decision-makers against those criteria with explicit qualification and rejection reasons.
+- Routes unverified, stale, conflicting, or mismatched candidates to Manual Review instead of silently marking them qualified.
 
 ### 3. Human Authorization & 1-Click Dispatch
-- Every generated touch is strictly held in `AWAITING_APPROVAL`.
-- Dispatches directly into standard email clients or Gmail with a single click.
+- Every generated touch is strictly held in `AWAITING_APPROVAL` and checked by pre-approval safety validation.
+- Approved messages can be launched directly in Gmail or your default mail client (`mailto:`) without storing SMTP passwords.
 
-### 4. Enterprise Outbound & Email Analytics
-- Real-time conversion funnels: Researched (100%) $\rightarrow$ Feature Matched (94%) $\rightarrow$ Opens (64.8%) $\rightarrow$ Booked Replies (28.4%).
-- Feature attribution analytics showing which product capabilities generate the highest pipeline velocity.
-- Complete SQLite decision logging audit trail.
+### 4. Pipeline Analytics & Audit Logs
+- Live SQLite pipeline tracking across researched leads, touches drafted/sent, inbound replies, and human escalations.
+- Feature attribution counts and latest discovery run summaries computed directly from SQLite records.
+- Complete timestamped `decision_logs` audit trail across every stage.
 
 ---
 
 ## Technical Architecture
-- **Backend:** Python 3.9+, SQLite persistent state machine, DuckDuckGo HTML parser (pure Python, zero dynamic store panics).
-- **LLM Engine:** Local Ollama (`llama3`) or OpenRouter cloud fallback with strict prompt guardrails.
-- **Frontend:** Clay Design System with tactile Uber physics, 3D command dashboard art, interactive feature carousels, and Web Audio feedback.
+- **Backend:** Python 3.9+ (3.11 recommended for cloud deploy), SQLite persistent state machine, SSRF-safe web fetcher, local RAG ranker, and entity/role verification engine.
+- **LLM Engine:** Multi-provider orchestration supporting NVIDIA NIM, Google Gemini, FreeLLMAPI (OpenAI-compatible), and Local Ollama with automatic fallback and secret redaction.
+- **Frontend:** Responsive HTML/CSS/JS dashboard with interactive workflow walkthrough, live command console, pipeline filters, and SQLite analytics.

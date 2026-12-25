@@ -4,6 +4,10 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
 .env
 .env.local
 .env.*.local

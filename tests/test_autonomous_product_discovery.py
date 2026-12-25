@@ -2222,5 +2222,2479 @@ class TestPhase1ProductSettingsIntegrity(unittest.TestCase):
             self.assertNotIn(bad, inferred_kw)
 
 
+class TestSearchFallbackTimeoutAndDeadline(unittest.TestCase):
+    """Regression tests for Bing timeout isolation, RSS/DDGS fallback, ddgs migration, deadline bounds, and diagnostics."""
+
+    def test_ddgs_package_migration_and_dependency_alignment(self):
+        from pathlib import Path
+        from sales_agent.search import duckduckgo as ddg_mod
+
+        self.assertIn("from ddgs import DDGS", ddg_mod._DDGS_WORKER_SCRIPT)
+        self.assertNotIn("duckduckgo_search", ddg_mod._DDGS_WORKER_SCRIPT)
+        self.assertIn("verify=", ddg_mod._DDGS_WORKER_SCRIPT)
+
+        req_text = (Path(__file__).resolve().parents[1] / "requirements.txt").read_text(encoding="utf-8")
+        self.assertIn("ddgs>=", req_text)
+        self.assertNotIn("duckduckgo-search", req_text)
+
+    def test_bing_timeout_does_not_terminate_pipeline_and_triggers_ddgs_and_rss_fallbacks(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+
+        # Case A: _search_bing_html raises RuntimeError("... operation timed out") -> DDGS still runs & succeeds,
+        # and second query skips Bing via cooldown instead of re-burning timeout budget.
+        tool = DuckDuckGoSearchTool(cache_ttl_seconds=0)
+        bing_calls = []
+        ddgs_calls = []
+
+        def fake_bing_html(query, limit):
+            bing_calls.append(query)
+            raise RuntimeError("error sending request for url (https://www.bing.com/search?q=test): operation timed out")
+
+        def fake_ddgs(query, limit, backend_opt="auto"):
+            ddgs_calls.append(backend_opt)
+            if backend_opt == "auto":
+                # First backend inside DDGS also hits Bing timeout -> must NOT short-circuit remaining backends!
+                return [], "DDGSException: RuntimeError('error sending request for url (https://www.bing.com/search): operation timed out')"
+            return [{
+                "title": "MetroMart Retail — About & Supply Chain",
+                "url": "https://metromartretail.example.in/about",
+                "snippet": "MetroMart Retail operates 40 supermarkets and regional distribution warehouses across India.",
+            }], None
+
+        with patch.object(tool, "_search_urllib", return_value=([], "DuckDuckGo HTTP 202 challenge")), \
+             patch.object(tool, "_search_rss_fallback", return_value=([], "news_rss", None)), \
+             patch.object(tool, "_search_bing_html", side_effect=fake_bing_html), \
+             patch.object(tool, "_search_ddgs_isolated", side_effect=fake_ddgs):
+            res1 = tool.search_with_status("Retail India inventory expansion", max_results=3)
+            res2 = tool.search_with_status("FMCG distributor India warehouses", max_results=3)
+
+        self.assertEqual(res1["status"], "SUCCESS")
+        self.assertEqual(res1["backend"], "duckduckgo")
+        self.assertEqual(res1["results"][0]["url"], "https://metromartretail.example.in/about")
+        self.assertEqual(ddgs_calls[:2], ["auto", "duckduckgo"])
+
+        # Verify provider diagnostics recorded Bing timeout AND DDGS failure/success + elapsed_seconds
+        diag_by_name = {d["provider"]: d for d in res1["provider_diagnostics"]}
+        self.assertEqual(diag_by_name["bing_html"]["status"], "timeout")
+        self.assertTrue(diag_by_name["bing_html"]["timed_out"])
+        self.assertIn("operation timed out", diag_by_name["bing_html"]["error"])
+        self.assertGreaterEqual(diag_by_name["bing_html"]["elapsed_seconds"], 0.0)
+        self.assertEqual(diag_by_name["ddgs:auto"]["status"], "timeout")
+        self.assertEqual(diag_by_name["ddgs:duckduckgo"]["status"], "success")
+        self.assertEqual(diag_by_name["ddgs:duckduckgo"]["results_count"], 1)
+
+        # Second query skips Bing HTML due to cooldown -> bing_calls still length 1
+        self.assertEqual(res2["status"], "SUCCESS")
+        self.assertEqual(len(bing_calls), 1)
+        diag2_by_name = {d["provider"]: d for d in res2["provider_diagnostics"]}
+        self.assertEqual(diag2_by_name["bing_html"]["status"], "skipped_cooldown")
+
+        # Case B: _search_bing_news_rss throws RuntimeError operation timed out -> Google News RSS still executes!
+        tool_rss = DuckDuckGoSearchTool(cache_ttl_seconds=0)
+        google_calls = []
+
+        def fake_bing_rss(query, limit):
+            raise RuntimeError("error sending request for url (https://www.bing.com/news/search?q=test): operation timed out")
+
+        def fake_google_rss(query, limit):
+            google_calls.append(query)
+            return [{
+                "title": "FreshMart Retail Opens Automated Warehouse Hub",
+                "url": "https://freshmart.example.in/news/hub",
+                "snippet": "FreshMart Retail expanded warehouse operations across India.",
+            }], None
+
+        with patch.object(tool_rss, "_search_urllib", return_value=([], "DuckDuckGo timeout")), \
+             patch.object(tool_rss, "_search_bing_news_rss", side_effect=fake_bing_rss), \
+             patch.object(tool_rss, "_search_google_news_rss", side_effect=fake_google_rss):
+            rss_res = tool_rss.search_with_status("FreshMart Retail warehouse India", max_results=3)
+
+        self.assertEqual(rss_res["status"], "SUCCESS")
+        self.assertIn("google_news_rss", rss_res["backend"])
+        self.assertEqual(len(google_calls), 1)
+        rss_diags = {d["provider"]: d for d in rss_res["provider_diagnostics"]}
+        self.assertEqual(rss_diags["bing_news_rss"]["status"], "timeout")
+        self.assertTrue(rss_diags["bing_news_rss"]["timed_out"])
+        self.assertEqual(rss_diags["google_news_rss"]["status"], "success")
+
+    def test_all_providers_failed_returns_honest_failure_without_invented_companies(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+
+        tool = DuckDuckGoSearchTool(cache_ttl_seconds=0)
+        with patch.object(tool, "_search_urllib", side_effect=TimeoutError("DDG read timed out")), \
+             patch.object(tool, "_search_bing_news_rss", side_effect=RuntimeError("error sending request (https://www.bing.com/news): operation timed out")), \
+             patch.object(tool, "_search_google_news_rss", return_value=([], "Google News RSS HTTP 503")), \
+             patch.object(tool, "_search_bing_html", side_effect=RuntimeError("error sending request (https://www.bing.com/search): operation timed out")), \
+             patch.object(tool, "_search_ddgs_isolated", return_value=([], "DDGSException: RuntimeError('operation timed out')")):
+            search_res = tool.search_with_status("Retail India warehouse", max_results=5)
+
+        self.assertEqual(search_res["status"], "FAILED")
+        self.assertEqual(search_res["results"], [])
+        self.assertTrue(search_res["timed_out"])
+        self.assertTrue(search_res["error"])
+        self.assertGreaterEqual(search_res["elapsed_seconds"], 0.0)
+        provs = [d["provider"] for d in search_res["provider_diagnostics"]]
+        for expected in ("urllib_html", "bing_news_rss", "google_news_rss", "bing_html", "ddgs:auto"):
+            self.assertIn(expected, provs)
+
+        # Verify CompanyDiscoveryEngine invents ZERO companies and never triggers offline catalog on custom products
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM(), search_tool=tool)
+        stockpilot = {
+            "product_name": "StockPilot AI",
+            "what_it_does": "AI inventory management and warehouse forecasting for retail and wholesale.",
+            "target_industries": "Retail, Wholesale, FMCG",
+            "target_geography": "India",
+        }
+        with patch.object(tool, "_search_urllib", return_value=([], "DDG timed out")), \
+             patch.object(tool, "_search_bing_news_rss", return_value=([], "Bing News timed out")), \
+             patch.object(tool, "_search_google_news_rss", return_value=([], "Google News timed out")), \
+             patch.object(tool, "_search_bing_html", return_value=([], "Bing HTML timed out")), \
+             patch.object(tool, "_search_ddgs_isolated", return_value=([], "DDGS timed out")):
+            matches = engine.auto_match_companies_for_product(my_product_settings=stockpilot, max_wall_seconds=5.0)
+            disc_res = engine.discover("Nonexistent Target Co", my_product_settings=stockpilot, mode="live", time_budget_seconds=5.0)
+
+        self.assertEqual(matches, [])
+        self.assertEqual(engine.last_match_diagnostics["search_status"], "FAILED")
+        self.assertFalse(engine.last_match_diagnostics["used_offline_fallback"])
+        self.assertTrue(engine.last_match_diagnostics["provider_diagnostics"])
+        self.assertTrue(engine.last_match_diagnostics["provider_summary"])
+
+        self.assertEqual(disc_res["status"], "SEARCH_FAILED")
+        self.assertEqual(disc_res["prospects"], [])
+        self.assertFalse(disc_res["is_offline_fallback"])
+        self.assertTrue(disc_res["source_provenance"]["provider_summary"])
+
+    def test_discovery_deadline_clamps_providers_and_skips_overrun(self):
+        import time
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+
+        tool = DuckDuckGoSearchTool(cache_ttl_seconds=0, connect_timeout=3.5, read_timeout=6.0)
+        seen_ddg_timeouts = []
+
+        def slow_ddg(query, limit):
+            seen_ddg_timeouts.append((tool.connect_timeout, tool.read_timeout))
+            time.sleep(0.35)
+            return [], "Timeout querying DuckDuckGo"
+
+        def never_should_run_full_budget(query, limit):
+            time.sleep(0.1)
+            return [], "Timeout"
+
+        t0 = time.monotonic()
+        tight_deadline = t0 + 0.30
+        with patch.object(tool, "_search_urllib", side_effect=slow_ddg), \
+             patch.object(tool, "_search_bing_news_rss", side_effect=never_should_run_full_budget), \
+             patch.object(tool, "_search_google_news_rss", side_effect=never_should_run_full_budget), \
+             patch.object(tool, "_search_bing_html", side_effect=never_should_run_full_budget), \
+             patch.object(tool, "_search_ddgs_isolated", return_value=([], "timeout")):
+            res = tool.search_with_status("deadline enforcement test", max_results=3, deadline=tight_deadline)
+        elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 0.9)
+        self.assertTrue(res["timed_out"])
+        # Clamped timeouts must stay below default 3.5 / 6.0 when deadline budget is ~0.30s
+        self.assertTrue(seen_ddg_timeouts)
+        self.assertLess(seen_ddg_timeouts[0][0], 1.0)
+        self.assertLess(seen_ddg_timeouts[0][1], 1.0)
+        self.assertTrue(
+            any(d["status"] == "skipped_deadline" for d in res["provider_diagnostics"]),
+            f"Expected skipped_deadline in {res['provider_diagnostics']}",
+        )
+
+        # Verify CompanyDiscoveryEngine stops querying once time_budget_seconds elapses
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM(), search_tool=tool)
+        queries_attempted = []
+
+        def slow_search_tool(query, max_results=5):
+            queries_attempted.append(query)
+            time.sleep(0.28)
+            return {
+                "status": "NO_RESULTS",
+                "results": [],
+                "error": None,
+                "backend": None,
+                "elapsed_seconds": 0.28,
+                "timed_out": False,
+                "provider_diagnostics": [
+                    {"provider": "mock_search", "query": query, "status": "empty", "timed_out": False, "results_count": 0, "elapsed_seconds": 0.28, "error": None}
+                ],
+            }
+
+        with patch.object(tool, "search_with_status", side_effect=slow_search_tool):
+            cands = engine._generate_dynamic_candidates_for_product(
+                my_product_settings={
+                    "product_name": "StockPilot AI",
+                    "target_industries": "Retail, E-commerce, Wholesale, FMCG",
+                    "target_geography": "India",
+                },
+                allow_offline_fallback=False,
+                max_queries=5,
+                time_budget_seconds=0.35,
+                use_llm=False,
+            )
+
+        self.assertEqual(cands, [])
+        self.assertTrue(engine.last_match_diagnostics["timed_out"])
+        self.assertLess(len(queries_attempted), 5)
+        self.assertIn("mock_search", engine.last_match_diagnostics["provider_summary"])
+
+
+class TestStockPilotProductDrivenMatchingRegression(unittest.TestCase):
+    """Regression suite proving product changes drive queries, filtering, caches, feature fit, and UI pills."""
+
+    STOCKPILOT_SETTINGS = {
+        "product_name": "StockPilot AI",
+        "what_it_does": (
+            "AI-powered inventory management software that helps retailers, wholesalers, "
+            "and distributors track stock in real time, forecast product demand, automate "
+            "replenishment, prevent stockouts and overstocking, and optimize warehouse operations."
+        ),
+        "problems_solved": (
+            "Frequent stockouts, excess inventory, inaccurate stock records, manual inventory "
+            "tracking, poor demand forecasting, delayed stock replenishment, warehouse inefficiency"
+        ),
+        "ideal_customer_profile": (
+            "Small and medium-sized retail chains, multi-location retailers, wholesalers, "
+            "distributors, and e-commerce businesses managing large product catalogs and warehouses."
+        ),
+        "target_industries": "Retail, E-commerce, Wholesale, Distribution, FMCG, Consumer Goods, Logistics",
+        "target_geography": "India",
+        "target_company_size": "Small and Medium Businesses (SMBs), Mid-Market (10–500 employees)",
+        "target_buyer_roles": (
+            "Head of Supply Chain, Supply Chain Manager, Inventory Manager, "
+            "Head of Operations, Warehouse Manager, COO"
+        ),
+        "excluded_entities": "None",
+        "relevant_keywords": "",
+        "min_fit_score": "60",
+        "product_features": "[]",
+    }
+
+    def setUp(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+        DuckDuckGoSearchTool.clear_cache()
+        SafeWebFetcher.clear_cache()
+
+    def tearDown(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+        DuckDuckGoSearchTool.clear_cache()
+        SafeWebFetcher.clear_cache()
+
+    def test_stockpilot_queries_cover_industries_size_geo_roles_and_stay_product_agnostic(self):
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+        self.assertEqual(len(profile["target_industries"]), 7)
+        self.assertIn("Logistics", profile["target_industries"])
+
+        queries = generate_product_discovery_queries(profile, max_queries=5)
+        joined = " | ".join(queries).lower()
+        self.assertIn("india", joined)
+        self.assertIn("retail", joined)
+        self.assertIn("e-commerce", joined)
+        self.assertIn("wholesale", joined)
+        self.assertTrue("smb" in joined or "mid-market" in joined)
+        self.assertIn("head of supply chain", joined)
+
+        dental = extract_product_profile({
+            "product_name": "SmileFlow PMS",
+            "what_it_does": "Patient scheduling and insurance billing workflows for outpatient dental clinics.",
+            "target_industries": "Healthcare, Dental",
+            "target_geography": "Canada",
+        })
+        dental_q = " ".join(generate_product_discovery_queries(dental, max_queries=5)).lower()
+        self.assertIn("canada", dental_q)
+        self.assertNotIn("warehouse", dental_q)
+        self.assertNotIn("stockout", dental_q)
+
+    def test_media_agencies_and_unrelated_saas_rejected_for_non_software_product(self):
+        from sales_agent.search.product_intelligence import extract_companies_from_evidence
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+        mocked_items = [
+            {
+                "title": "How SEO Teams Track Ecommerce Inventory Trends - Search Engine Journal",
+                "url": "https://www.searchenginejournal.com/article/ecommerce-inventory-guide/",
+                "snippet": "Search Engine Journal guide on retail SEO trends and e-commerce strategies.",
+                "site_name": "Search Engine Journal",
+                "schema_types": ["NewsArticle", "NewsMediaOrganization"],
+                "fetched_text": "Published by Search Engine Journal editorial team.",
+            },
+            {
+                "title": "Metro Brands Ltd expands retail footwear stores and warehouse replenishment in India",
+                "url": "https://www.cnbctv18.com/market/metro-brands-expands-india-warehousing-20053233.htm",
+                "snippet": "Metro Brands Ltd in India is modernizing inventory replenishment across multi-location retail stores.",
+                "site_name": "CNBCTV18",
+                "schema_types": ["NewsMediaOrganization"],
+                "fetched_text": "Metro Brands Ltd operates over 800 retail outlets in India and faces frequent stockouts and warehouse inefficiencies.",
+            },
+            {
+                "title": "BAZU - Custom Software Development Company & IT Outsourcing",
+                "url": "https://bazu.company/",
+                "snippet": "Custom software development company and IT outsourcing agency. Hire dedicated developers for web and retail apps.",
+                "org_name": "BAZU",
+                "fetched_text": "BAZU is a custom software development agency providing hire dedicated developers and IT outsourcing.",
+            },
+            {
+                "title": "CleverX - B2B User Research Platform | Paid Surveys",
+                "url": "https://cleverx.com/",
+                "snippet": "User research platform to recruit research participants and run paid surveys and user interviews. Book a demo and view pricing plans.",
+                "org_name": "CleverX",
+                "schema_types": ["SoftwareApplication"],
+                "fetched_text": "CleverX is a B2B user research platform. Start free trial or book a demo. Pricing plans.",
+            },
+            {
+                "title": "10 Top Barcode Inventory Management Software (Updated) - MSDynamicsWorld.com",
+                "url": "https://www.msdynamicsworld.com/story/top-barcode-inventory-software",
+                "snippet": "Barcode Inventory Management Software helps teams track products.",
+                "site_name": "MSDynamicsWorld.com",
+                "fetched_text": "10 Top Barcode Inventory Management Software listicle.",
+            },
+            {
+                "title": "Metro Brands Ltd | Official Retail & Distribution India",
+                "url": "https://www.metrobrands.com/operations",
+                "snippet": "Metro Brands Ltd manages multi-location retail stores and distribution warehouses across India.",
+                "org_name": "Metro Brands Ltd",
+                "legal_name": "Metro Brands Ltd",
+                "schema_types": ["Organization"],
+                "fetched_text": "Metro Brands Ltd is an Indian retail chain managing inventory tracking, demand forecasting, and warehouse replenishment across India.",
+            },
+        ]
+        extracted = extract_companies_from_evidence(mocked_items, profile, category_fallback="Retail")
+        names_low = {c["name"].lower() for c in extracted}
+        self.assertNotIn("search engine journal", names_low)
+        self.assertNotIn("cnbctv18", names_low)
+        self.assertNotIn("bazu", names_low)
+        self.assertNotIn("cleverx", names_low)
+        self.assertNotIn("barcode inventory management software", names_low)
+        self.assertTrue(any("metro brands" in n for n in names_low))
+
+        # Verify engine matching drops irrelevant entities & never outputs OutreachIQ legacy features
+        engine = CompanyDiscoveryEngine()
+        with patch.object(
+            engine.search_tool,
+            "search_with_status",
+            return_value={"status": "SUCCESS", "results": mocked_items, "error": None, "backend": "mock", "provider_diagnostics": []},
+        ), patch.object(
+            SafeWebFetcher,
+            "fetch_page",
+            return_value={
+                "fetch_status": "SUCCESS",
+                "url": "https://www.metrobrands.com/operations",
+                "text": "Metro Brands Ltd operates retail stores and warehouse inventory replenishment across India.",
+                "org_name": "Metro Brands Ltd",
+                "legal_name": "Metro Brands Ltd",
+                "schema_types": ["Organization"],
+            },
+        ):
+            matches = engine.auto_match_companies_for_product(
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                category="all",
+                max_wall_seconds=10.0,
+            )
+
+        matched_names = {m["company"].lower() for m in matches}
+        self.assertNotIn("search engine journal", matched_names)
+        self.assertNotIn("cnbctv18", matched_names)
+        self.assertNotIn("bazu", matched_names)
+        self.assertNotIn("cleverx", matched_names)
+        self.assertTrue(any("metro brands" in n for n in matched_names))
+        for m in matches:
+            feat_name = str((m.get("matched_feature") or {}).get("name") or "")
+            self.assertNotIn("1-Click Direct Email Dispatch", feat_name)
+            self.assertNotIn("Autonomous RAG Market Recon", feat_name)
+
+    def test_product_switch_clears_stale_cache_and_updates_discovery_and_feature_fit(self):
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+        engine = CompanyDiscoveryEngine()
+        vault_settings = {
+            "product_name": "VaultShield SOC2",
+            "what_it_does": "Continuous SOC2 compliance automation and cloud vulnerability scanning for SaaS teams.",
+            "problems_solved": "Manual security audits, cloud misconfigurations, compliance backlog",
+            "target_industries": "B2B SaaS, Cloud Infrastructure",
+            "target_geography": "Germany",
+            "target_buyer_roles": "CISO, VP Security",
+            "product_features": json.dumps([
+                {
+                    "id": "feat_soc2",
+                    "name": "Continuous SOC2 Evidence Collector",
+                    "headline": "Automate cloud compliance checks",
+                    "description": "Collects SOC2 audit evidence automatically.",
+                    "target_trigger": "SaaS teams preparing for SOC2 audits or scaling cloud security.",
+                    "pitch_angle": "Cut audit prep time in half.",
+                }
+            ]),
+        }
+
+        queries_seen = []
+
+        def fake_search(q, max_results=5):
+            queries_seen.append(q)
+            q_low = q.lower()
+            if any(tok in q_low for tok in ("nordcloud", "germany", "soc2", "compliance", "ciso", "security", "saas")):
+                return {
+                    "status": "SUCCESS",
+                    "results": [{
+                        "title": "NordCloud SaaS GmbH scales cloud security in Germany",
+                        "url": "https://nordcloudsaas.example/security",
+                        "snippet": "NordCloud SaaS GmbH in Germany is automating SOC2 compliance and vulnerability scanning.",
+                    }],
+                    "error": None,
+                    "backend": "mock",
+                    "provider_diagnostics": [],
+                }
+            return {
+                "status": "SUCCESS",
+                "results": [{
+                    "title": "Metro Mart Retail expands warehouses and inventory tracking across India",
+                    "url": "https://www.metromartretail.com/about",
+                    "snippet": "Metro Mart Retail operates retail stores and warehouse inventory replenishment across India.",
+                }],
+                "error": None,
+                "backend": "mock",
+                "provider_diagnostics": [],
+            }
+
+        def fake_fetch(url):
+            if "nordcloudsaas" in url:
+                return {
+                    "fetch_status": "SUCCESS",
+                    "url": url,
+                    "text": "NordCloud SaaS GmbH is a B2B SaaS platform in Germany scaling SOC2 compliance and cloud security audits.",
+                    "org_name": "NordCloud SaaS GmbH",
+                    "legal_name": "NordCloud SaaS GmbH",
+                    "schema_types": ["Organization"],
+                }
+            return {
+                "fetch_status": "SUCCESS",
+                "url": url,
+                "text": "Metro Mart Retail operates retail chains and warehouses across India managing stock replenishment and demand forecasting.",
+                "org_name": "Metro Mart Retail",
+                "legal_name": "Metro Mart Retail",
+                "schema_types": ["Organization"],
+            }
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=fake_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=fake_fetch):
+            # 1. Run matching for StockPilot AI and seed cache manually to verify invalidation on switch
+            matches_a = engine.auto_match_companies_for_product(my_product_settings=self.STOCKPILOT_SETTINGS, max_wall_seconds=10.0)
+            engine.search_tool._cache_set("stale_stockpilot_query", 5, "SUCCESS", [{"title": "Old", "url": "https://old.example", "snippet": "old"}], None, "mock")
+            engine.web_fetcher._set_cache("https://old.example", {"status": "SUCCESS", "text": "stale"})
+            self.assertGreater(len(matches_a), 0)
+            self.assertEqual(matches_a[0]["matched_feature"]["name"], "StockPilot AI")
+
+            # 2. Switch product to VaultShield SOC2 -> must clear stale caches & update queries/features
+            matches_b = engine.auto_match_companies_for_product(my_product_settings=vault_settings, max_wall_seconds=10.0)
+            self.assertIsNone(engine.search_tool._cache_get("stale_stockpilot_query", 5))
+            self.assertIsNone(engine.web_fetcher._get_cached("https://old.example"))
+            self.assertTrue(any("germany" in q.lower() for q in queries_seen))
+            self.assertGreater(len(matches_b), 0)
+            self.assertEqual(matches_b[0]["company"], "NordCloud SaaS GmbH")
+            self.assertEqual(matches_b[0]["matched_feature"]["name"], "Continuous SOC2 Evidence Collector")
+
+    def test_web_ui_market_matcher_is_dynamically_driven_by_active_product(self):
+        from sales_agent import web_ui
+        from sales_agent.db import Database
+        from sales_agent.agents.orchestrator import OutreachOrchestrator
+        from io import BytesIO
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_db = Database(os.path.join(tmp, "ui_dynamic_test.db"))
+            tmp_orch = OutreachOrchestrator(db=tmp_db)
+            with patch.object(web_ui, "db", tmp_db), patch.object(web_ui, "orchestrator", tmp_orch):
+                captured = {}
+                handler = object.__new__(web_ui.AgentWebHandler)
+                handler.path = "/"
+                handler.wfile = BytesIO()
+                handler.send_response = lambda code: captured.setdefault("status", code)
+                handler.send_header = lambda k, v: None
+                handler.end_headers = lambda: None
+                handler.do_GET()
+
+                html = handler.wfile.getvalue().decode("utf-8")
+                self.assertNotIn("All Major Buyers (20)", html)
+                self.assertNotIn("Cloud &amp; SaaS (11)", html)
+                self.assertNotIn("Fintech &amp; Dev Tools (1)", html)
+                self.assertIn("renderMarketCategoryPills", html)
+                self.assertIn("updateOverviewProductLabels", html)
+
+                import re, shutil, subprocess
+                if shutil.which("node"):
+                    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+                    for sc in scripts:
+                        if not sc.strip():
+                            continue
+                        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=True) as tf:
+                            tf.write(sc)
+                            tf.flush()
+                            chk = subprocess.run(["node", "--check", tf.name], capture_output=True, text=True)
+                            self.assertEqual(chk.returncode, 0, msg=f"Invalid JS in Web UI: {chk.stderr}")
+
+
+class TestStockPilotLeadQualityAndVerificationRegression(unittest.TestCase):
+    """Regression suite for SMB size enforcement, regional entity separation, dated signals, and multi-buyer quality."""
+
+    STOCKPILOT_SETTINGS = TestStockPilotProductDrivenMatchingRegression.STOCKPILOT_SETTINGS
+
+    def setUp(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+        DuckDuckGoSearchTool.clear_cache()
+        SafeWebFetcher.clear_cache()
+
+    def tearDown(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+        DuckDuckGoSearchTool.clear_cache()
+        SafeWebFetcher.clear_cache()
+
+    def test_size_enforcement_foreign_parent_guard_and_dated_signal_provenance(self):
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+        features = profile.get("main_features") or []
+
+        # 1. Verified Indian SMB (240 employees) with dated buying signal + verified inventory buyer role
+        smb_india_buyer = {
+            "company_name": "Kaveri Retail India",
+            "domain": "kaveriretail.in",
+            "website": "https://kaveriretail.in",
+            "domain_verified": True,
+            "org_verified": True,
+            "company_identity_verified": True,
+            "industry": "Retail, Distribution",
+            "company_overview": "Kaveri Retail India operates 18 retail stores and 2 distribution warehouses across India with 240 employees.",
+            "business_activities": ["Multi-location retail inventory tracking and warehouse replenishment in India"],
+            "potential_business_needs": ["Demand forecasting and stockout prevention across 18 retail stores"],
+            "recent_announcements": [{
+                "title": "Kaveri Retail India opens new Pune distribution warehouse to reduce stockouts",
+                "url": "https://kaveriretail.in/news/pune-warehouse",
+                "snippet": f"Published {today}. Expanding warehouse replenishment operations across India.",
+                "published_date": today,
+                "verification_tier": "VERIFIED_ARTICLE",
+                "is_verified_fact": True,
+            }],
+            "prospects": [{
+                "name": "Rohan Kulkarni",
+                "designation": "Head of Supply Chain",
+                "verification_status": "VERIFIED",
+                "source_url": "https://kaveriretail.in/leadership",
+            }],
+            "sources_retrieved": [
+                {"url": "https://kaveriretail.in/about", "title": "About", "fetched_excerpt": "240 employees, retail stores and warehouses across India inventory replenishment stockouts"},
+                {"url": "https://kaveriretail.in/news/pune-warehouse", "title": "Warehouse Expansion"},
+            ],
+            "source_provenance": {"live_search_snippets": 2, "fetched_webpages": 2},
+        }
+        fit_smb = score_company_fit(smb_india_buyer, features, product_profile=profile)
+        self.assertGreaterEqual(fit_smb["fit_score"], 75)
+        self.assertEqual(fit_smb["score_breakdown"]["geographic_fit"]["score"], 10)
+        self.assertEqual(fit_smb["score_breakdown"]["decision_maker_relevance"]["score"], 15)
+        self.assertEqual(len(fit_smb["buying_signals"]), 1)
+        self.assertEqual(fit_smb["buying_signals"][0]["source_url"], "https://kaveriretail.in/news/pune-warehouse")
+        self.assertEqual(fit_smb["buying_signals"][0]["published_date"], today)
+
+        # 2. Foreign subsidiary domain (batabd.com) & global enterprise outside 10-500 target + undated/URL-less signal
+        foreign_global_co = {
+            "company_name": "EuroFootwear",
+            "domain": "eurofootwearbd.com",
+            "website": "https://eurofootwearbd.com",
+            "domain_verified": True,
+            "org_verified": True,
+            "company_identity_verified": True,
+            "industry": "Retail",
+            "company_overview": "EuroFootwear is a global parent headquartered in Switzerland with 18,000 employees worldwide.",
+            "business_activities": ["Expanding retail warehouse automation (undated internal summary)"],
+            "recent_announcements": [{
+                "title": "EuroFootwear snippet without date",
+                "url": "https://eurofootwearbd.com/news",
+                "snippet": "Expanding distribution operations.",
+                "published_date": "Unknown",
+                "verification_tier": "SNIPPET_ONLY_UNVERIFIED",
+                "is_verified_fact": False,
+            }],
+            "prospects": [],
+            "sources_retrieved": [{"url": "https://eurofootwearbd.com/about", "title": "About", "fetched_excerpt": "18,000 employees retail inventory"}],
+            "source_provenance": {"live_search_snippets": 1, "fetched_webpages": 1},
+        }
+        fit_foreign = score_company_fit(foreign_global_co, features, product_profile=profile)
+        self.assertEqual(fit_foreign["score_breakdown"]["geographic_fit"]["score"], 0)
+        self.assertIn("mismatch", fit_foreign["score_breakdown"]["company_profile_match"]["reason"].lower())
+        self.assertLessEqual(fit_foreign["company_fit_score"], 45)
+        self.assertLessEqual(fit_foreign["fit_score"], 45)
+        self.assertEqual(len(fit_foreign["buying_signals"]), 0)
+
+        # 3. Unknown headcount receives zero size bonus and clearly reports unverified size
+        unknown_size_co = {
+            "company_name": "Narmada Wholesalers",
+            "domain": "narmadawholesale.in",
+            "website": "https://narmadawholesale.in",
+            "domain_verified": True,
+            "org_verified": True,
+            "company_identity_verified": True,
+            "industry": "Wholesale, Distribution",
+            "company_overview": "Narmada Wholesalers manages wholesale supply chains in India.",
+            "business_activities": [],
+            "recent_announcements": [],
+            "prospects": [],
+            "sources_retrieved": [{"url": "https://narmadawholesale.in/about", "title": "About", "fetched_excerpt": "wholesale distribution inventory stock India"}],
+            "source_provenance": {"live_search_snippets": 1, "fetched_webpages": 1},
+        }
+        fit_unk = score_company_fit(unknown_size_co, features, product_profile=profile)
+        self.assertLessEqual(fit_unk["score_breakdown"]["company_profile_match"]["score"], 10)
+        self.assertIn("not verified", fit_unk["score_breakdown"]["company_profile_match"]["reason"].lower())
+
+    def test_domain_and_reference_lookup_prefer_local_india_entity_and_multi_buyer_matching(self):
+        from datetime import datetime, timezone
+        from sales_agent.search.discovery import CompanyDiscoveryEngine, extract_company_domain
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        # 1. Domain preference: batabd.com penalized when target_geography is India; .in domain wins
+        selected = extract_company_domain(
+            "Bata India",
+            [
+                {"url": "https://batabd.com/about", "title": "Bata Bangladesh"},
+                {"url": "https://www.bata.in/about-us", "title": "Bata India Limited"},
+            ],
+            target_geography=["India"],
+        )
+        self.assertEqual(selected, "bata.in")
+
+        # 2. Reference lookup filters out .bd / Bangladesh Clearbit suggestions when India is requested
+        from unittest.mock import MagicMock
+        tool = DuckDuckGoSearchTool()
+        mock_cb = MagicMock()
+        mock_cb.status_code = 200
+        mock_cb.json.return_value = [
+            {"name": "Bata Bangladesh", "domain": "batabd.com"},
+            {"name": "Bata India Limited", "domain": "bata.in"},
+        ]
+        with patch("sales_agent.search.duckduckgo.requests.get", return_value=mock_cb):
+            ref_res, err = tool._search_company_reference_lookup("Bata India overview", limit=3)
+        self.assertIsNone(err)
+        self.assertTrue(any("bata.in" in r["url"] for r in ref_res))
+        self.assertFalse(any("batabd.com" in r["url"] for r in ref_res))
+
+        # 3. Multiple genuinely relevant retailers & wholesalers returned within budget; unverified buyer stays MANUAL_REVIEW
+        from sales_agent.llm.ollama_client import OllamaClient
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        engine = CompanyDiscoveryEngine(
+            ollama=OllamaClient(base_url="http://127.0.0.1:59999", nvidia_api_key="", gemini_api_key="", freellmapi_api_key="")
+        )
+
+        def multi_search(q, max_results=5):
+            ql = q.lower()
+            if "kaveri" in ql:
+                return {
+                    "status": "SUCCESS",
+                    "results": [{
+                        "title": "Kaveri Retail India expands warehouse replenishment in India",
+                        "url": "https://www.kaveriretail.in/operations",
+                        "snippet": f"Published {today}. Kaveri Retail India (220 employees) prevents stockouts across 20 retail stores in India.",
+                        "published_date": today,
+                    }],
+                    "error": None,
+                    "backend": "mock",
+                    "provider_diagnostics": [],
+                }
+            if "shakti" in ql:
+                return {
+                    "status": "SUCCESS",
+                    "results": [{
+                        "title": "Shakti Wholesale Distributors scales FMCG inventory in India",
+                        "url": "https://www.shaktiwholesale.in/about",
+                        "snippet": f"Published {today}. Shakti Wholesale Distributors manages FMCG wholesale warehouses and inventory tracking across India.",
+                        "published_date": today,
+                    }],
+                    "error": None,
+                    "backend": "mock",
+                    "provider_diagnostics": [],
+                }
+            return {
+                "status": "SUCCESS",
+                "results": [
+                    {
+                        "title": "Kaveri Retail India expands warehouse replenishment across India",
+                        "url": "https://www.kaveriretail.in/operations",
+                        "snippet": f"Published {today}. Kaveri Retail India (220 employees) prevents stockouts and manages multi-location retail inventory in India.",
+                        "published_date": today,
+                    },
+                    {
+                        "title": "Shakti Wholesale Distributors modernizes FMCG warehouse stock in India",
+                        "url": "https://www.shaktiwholesale.in/about",
+                        "snippet": f"Published {today}. Shakti Wholesale Distributors operates wholesale FMCG distribution hubs across India.",
+                        "published_date": today,
+                    },
+                ],
+                "error": None,
+                "backend": "mock",
+                "provider_diagnostics": [],
+            }
+
+        def multi_fetch(url):
+            if "kaveriretail" in url:
+                return {
+                    "fetch_status": "SUCCESS",
+                    "url": url,
+                    "text": (
+                        f"Published: {today}. Kaveri Retail India employs 220 employees across retail outlets and regional warehouses in India, "
+                        "addressing stockouts and demand forecasting. Leadership: Rohan Kulkarni serves as Head of Supply Chain."
+                    ),
+                    "org_name": "Kaveri Retail India",
+                    "legal_name": "Kaveri Retail India",
+                    "schema_types": ["Organization"],
+                    "published_date": today,
+                }
+            return {
+                "fetch_status": "SUCCESS",
+                "url": url,
+                "text": (
+                    f"Published: {today}. Shakti Wholesale Distributors operates FMCG wholesale distribution warehouses in India "
+                    "managing inventory tracking and delayed stock replenishment."
+                ),
+                "org_name": "Shakti Wholesale Distributors",
+                "legal_name": "Shakti Wholesale Distributors",
+                "schema_types": ["Organization"],
+                "published_date": today,
+            }
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=multi_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=multi_fetch):
+            matches = engine.auto_match_companies_for_product(
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                category="all",
+                max_wall_seconds=12.0,
+            )
+
+        self.assertGreaterEqual(len(matches), 2)
+        by_name = {m["company"]: m for m in matches}
+        self.assertIn("Kaveri Retail India", by_name)
+        self.assertIn("Shakti Wholesale Distributors", by_name)
+        self.assertEqual(by_name["Kaveri Retail India"]["qualification_status"], "QUALIFIED")
+        self.assertEqual(by_name["Kaveri Retail India"]["prospect_name"], "Rohan Kulkarni")
+        self.assertEqual(by_name["Shakti Wholesale Distributors"]["qualification_status"], "MANUAL_REVIEW")
+        self.assertEqual(by_name["Shakti Wholesale Distributors"]["prospect_name"], "Executive Contact Unverified")
+
+    def test_bata_oversized_and_nimida_low_relevance_founder_never_qualify(self):
+        from datetime import datetime, timezone
+        from io import BytesIO
+        import re, shutil, subprocess
+        from sales_agent import web_ui
+        from sales_agent.db import Database
+        from sales_agent.agents.orchestrator import OutreachOrchestrator
+        from sales_agent.llm.ollama_client import OllamaClient
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(os.path.join(tmp, "bata_nimida_test.db"))
+            db.save_product_settings(self.STOCKPILOT_SETTINGS)
+            orch = OutreachOrchestrator(
+                db=db,
+                ollama=OllamaClient(base_url="http://127.0.0.1:59999", nvidia_api_key="", gemini_api_key="", freellmapi_api_key=""),
+            )
+
+            pages = {
+                # 1. Bata India: large enterprise (32,000+ employees) outside configured 10-500 SMB target
+                "https://www.bata.in/about": {
+                    "fetch_status": "SUCCESS",
+                    "url": "https://www.bata.in/about",
+                    "text": (
+                        f"Published: {today}. Bata India is a major retail footwear chain across India "
+                        "with 32,000+ employees managing multi-warehouse inventory replenishment and store stock. "
+                        "Leadership: Priya Nair serves as Head of Supply Chain."
+                    ),
+                    "org_name": "Bata India",
+                    "legal_name": "Bata India Ltd",
+                    "schema_types": ["Organization"],
+                    "published_date": today,
+                },
+                # 2. Nimida Group: Problem 0/20, Capability 0/20, off-industry/low-fit, verified Founder ONLY
+                "https://www.nimidagroup.in/about": {
+                    "fetch_status": "SUCCESS",
+                    "url": "https://www.nimidagroup.in/about",
+                    "text": (
+                        f"Published: {today}. Nimida Group is an investment holding group in India. "
+                        "Leadership: Rajesh Sharma, Founder."
+                    ),
+                    "org_name": "Nimida Group",
+                    "legal_name": "Nimida Group",
+                    "schema_types": ["Organization"],
+                    "published_date": today,
+                },
+                # 3. Genuine qualified SMB retail/wholesale buyer inside 10-500 range with Head of Operations
+                "https://www.kaveriretail.in/operations": {
+                    "fetch_status": "SUCCESS",
+                    "url": "https://www.kaveriretail.in/operations",
+                    "text": (
+                        f"Published: {today}. Kaveri Retail India has 180 employees across retail outlets and warehouses in India "
+                        "addressing stockouts, demand forecasting, and inventory replenishment. "
+                        "Leadership: Ananya Verma serves as Head of Operations."
+                    ),
+                    "org_name": "Kaveri Retail India",
+                    "legal_name": "Kaveri Retail India",
+                    "schema_types": ["Organization"],
+                    "published_date": today,
+                },
+            }
+
+            def fake_search(q, max_results=5):
+                ql = q.lower()
+                if "bata" in ql:
+                    return {
+                        "status": "SUCCESS",
+                        "results": [{
+                            "title": "Bata India Retail Footwear Operations",
+                            "url": "https://www.bata.in/about",
+                            "snippet": f"Published {today}. Bata India has 32,000+ employees across India retail stores.",
+                            "published_date": today,
+                        }],
+                        "error": None,
+                        "backend": "mock",
+                        "provider_diagnostics": [],
+                    }
+                if "nimida" in ql:
+                    return {
+                        "status": "SUCCESS",
+                        "results": [{
+                            "title": "Nimida Group Overview India",
+                            "url": "https://www.nimidagroup.in/about",
+                            "snippet": f"Published {today}. Nimida Group India Founder Rajesh Sharma.",
+                            "published_date": today,
+                        }],
+                        "error": None,
+                        "backend": "mock",
+                        "provider_diagnostics": [],
+                    }
+                if "kaveri" in ql:
+                    return {
+                        "status": "SUCCESS",
+                        "results": [{
+                            "title": "Kaveri Retail India expands warehouses across India",
+                            "url": "https://www.kaveriretail.in/operations",
+                            "snippet": f"Published {today}. Kaveri Retail India (180 employees) reduces retail stockouts in India.",
+                            "published_date": today,
+                        }],
+                        "error": None,
+                        "backend": "mock",
+                        "provider_diagnostics": [],
+                    }
+                return {
+                    "status": "SUCCESS",
+                    "results": [
+                        {
+                            "title": "Bata India Retail Operations",
+                            "url": "https://www.bata.in/about",
+                            "snippet": f"Published {today}. Bata India employs 32,000+ employees across retail stores in India.",
+                            "published_date": today,
+                        },
+                        {
+                            "title": "Nimida Group India",
+                            "url": "https://www.nimidagroup.in/about",
+                            "snippet": f"Published {today}. Nimida Group holding firm in India. Founder Rajesh Sharma.",
+                            "published_date": today,
+                        },
+                        {
+                            "title": "Kaveri Retail India expands warehouses across India",
+                            "url": "https://www.kaveriretail.in/operations",
+                            "snippet": f"Published {today}. Kaveri Retail India (180 employees) operates retail warehouses in India.",
+                            "published_date": today,
+                        },
+                    ],
+                    "error": None,
+                    "backend": "mock",
+                    "provider_diagnostics": [],
+                }
+
+            def fake_fetch(url):
+                return dict(pages[url])
+
+            with patch.object(orch.discovery_engine.search_tool, "search_with_status", side_effect=fake_search), \
+                 patch.object(SafeWebFetcher, "fetch_page", side_effect=fake_fetch):
+                # A. Autonomous Market Matcher drops both Bata (32,000+ employees) and Nimida (0 Problem/Capability)
+                auto_matches = orch.match_companies_for_product(category="all")
+                auto_names = [m["company"] for m in auto_matches]
+                self.assertNotIn("Bata India", auto_names)
+                self.assertNotIn("Nimida Group", auto_names)
+                self.assertIn("Kaveri Retail India", auto_names)
+                self.assertEqual(auto_matches[0]["qualification_status"], "QUALIFIED")
+
+                # B. Direct scans of Bata & Nimida are REJECTED / never QUALIFIED
+                bata_res = orch.match_companies_for_product(custom_companies=["Bata India"])[0]
+                self.assertTrue(bata_res["size_mismatch"])
+                self.assertLessEqual(bata_res["fit_score"], 45)
+                self.assertEqual(bata_res["qualification_status"], "REJECTED")
+
+                nimida_res = orch.match_companies_for_product(custom_companies=["Nimida Group"])[0]
+                self.assertLess(nimida_res["fit_score"], 60)
+                self.assertEqual(nimida_res["score_breakdown"]["problem_relevance"]["score"], 0)
+                self.assertEqual(nimida_res["score_breakdown"]["product_capability_match"]["score"], 0)
+                self.assertFalse(nimida_res["buyer_verified"])  # Merely a Founder is NOT a qualified buyer
+                self.assertNotEqual(nimida_res["qualification_status"], "QUALIFIED")
+
+                # C. Even if someone tries to launch Nimida or Bata via API, no fake qualified lead is created
+                leads_before = len(db.list_leads())
+                launch_nimida = orch.select_and_launch_prospect(
+                    company=nimida_res["company"],
+                    prospect_name="Rajesh Sharma",
+                    designation="Founder",
+                    context_dossier={**nimida_res["context_dossier"], "qualification_status": nimida_res["qualification_status"], "buyer_verified": nimida_res["buyer_verified"]},
+                )
+                self.assertEqual(launch_nimida["status"], "MANUAL_REVIEW")
+                self.assertEqual(len(db.list_leads()), leads_before)
+
+                # D. Autonomous Discovery Pipeline marks Bata/Nimida REJECTED/MANUAL_REVIEW and Kaveri QUALIFIED
+                run_res = orch.run_autonomous_discovery(limit=3, custom_companies=["Bata India", "Nimida Group", "Kaveri Retail India"])
+                self.assertEqual(len(run_res["qualified"]), 1)
+                self.assertEqual(run_res["qualified"][0]["company_name"], "Kaveri Retail India")
+                self.assertTrue(all(q["fit_score"] >= 60 for q in run_res["qualified"]))
+                non_qual_statuses = {c["company_name"]: c["qualification_status"] for c in (run_res["manual_review"] + run_res["rejected"])}
+                self.assertEqual(non_qual_statuses.get("Bata India"), "REJECTED")
+                self.assertIn(non_qual_statuses.get("Nimida Group"), ("MANUAL_REVIEW", "REJECTED"))
+
+            # E. Web UI does NOT override MANUAL_REVIEW/REJECTED with verification_status === 'VERIFIED' and parses cleanly
+            with patch.object(web_ui, "db", db), patch.object(web_ui, "orchestrator", orch):
+                buf = BytesIO()
+                handler = object.__new__(web_ui.AgentWebHandler)
+                handler.path = "/"
+                handler.wfile = buf
+                handler.send_response = lambda *a, **kw: None
+                handler.send_header = lambda *a, **kw: None
+                handler.end_headers = lambda *a, **kw: None
+                handler.do_GET()
+                html = buf.getvalue().decode("utf-8")
+                self.assertNotIn("m.verification_status === 'VERIFIED' && m.buyer_verified !== false", html)
+                self.assertIn("Rejected (Outside ICP)", html)
+                if shutil.which("node"):
+                    scripts = re.findall(r"<script[^>]*>(.*?)</script>", html, re.S)
+                    for sc in scripts:
+                        if sc.strip():
+                            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=True) as tf:
+                                tf.write(sc); tf.flush()
+                                chk = subprocess.run(["node", "--check", tf.name], capture_output=True, text=True)
+                                self.assertEqual(chk.returncode, 0, msg=chk.stderr)
+
+    def test_gemini_migration_and_three_provider_failure_discovery_completes_without_timeout(self):
+        import sqlite3, time, requests
+        from datetime import datetime, timezone
+        from unittest.mock import MagicMock
+        from sales_agent.db import Database
+        from sales_agent.llm.ollama_client import OllamaClient, DEFAULT_GEMINI_MODEL
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        self.assertEqual(DEFAULT_GEMINI_MODEL, "gemini-3.8-flash")
+        OllamaClient.reset_cooldown()
+
+        # 1. Stale saved gemini-2.0-flash DB setting automatically migrates to gemini-3.8-flash
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "gemini_migrate.db")
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+            conn.execute("INSERT INTO settings (key, value) VALUES ('gemini_model', 'gemini-2.0-flash')")
+            conn.commit()
+            conn.close()
+
+            migrated_db = Database(db_path)
+            loaded = migrated_db.get_product_settings()
+            self.assertEqual(loaded.get("gemini_model"), "gemini-3.8-flash")
+
+            # OllamaClient also migrates explicit/stale gemini-2.0-flash cleanly
+            llm_mig = OllamaClient(gemini_api_key="AIzaSyDUMMY", gemini_model="gemini-2.0-flash")
+            self.assertEqual(llm_mig.gemini_model, "gemini-3.8-flash")
+
+        # 2. Simulate ALL 3 providers failing sequentially (NVIDIA timeout, Gemini 404, Ollama timeout):
+        #    - Timeouts are clamped strictly (<= 5s) instead of burning 25s + 40s + 18s
+        #    - Each failed provider enters cooldown so subsequent calls skip in 0ms
+        #    - Deterministic search, extraction, verification, and qualification complete fast cleanly
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        provider_calls = []
+        client = OllamaClient(
+            base_url="http://127.0.0.1:11434",
+            model="llama3.2",
+            nvidia_api_key="nvapi-DUMMY_TIMEOUT",
+            gemini_api_key="AIzaSyDUMMY_404",
+            gemini_model="gemini-2.0-flash",
+            freellmapi_api_key="",
+            provider="auto",
+            cooldown_seconds=60.0,
+        )
+        self.assertEqual(client.gemini_model, "gemini-3.8-flash")
+
+        def failing_post(url, headers=None, json=None, timeout=None, proxies=None):
+            provider_calls.append({"url": url, "timeout": timeout, "model": (json or {}).get("model")})
+            if "integrate.api.nvidia.com" in url:
+                raise requests.exceptions.Timeout("NVIDIA timed out")
+            if "generativelanguage.googleapis.com" in url:
+                resp = MagicMock()
+                resp.status_code = 404
+                resp.text = "Model not found"
+                return resp
+            if "/api/generate" in url:
+                raise requests.exceptions.Timeout("Local Ollama timed out")
+            raise AssertionError(f"Unexpected URL {url}")
+
+        def failing_get(url, headers=None, timeout=None, proxies=None):
+            resp = MagicMock()
+            resp.status_code = 200
+            resp.json.return_value = {"models": [{"name": "llama3.2"}]}
+            return resp
+
+        engine = CompanyDiscoveryEngine(ollama=client)
+
+        def deterministic_search(q, max_results=5):
+            ql = q.lower()
+            if "kaveri" in ql:
+                return {
+                    "status": "SUCCESS",
+                    "results": [{
+                        "title": "Kaveri Retail India expands warehouse replenishment",
+                        "url": "https://www.kaveriretail.in/operations",
+                        "snippet": f"Published {today}. Kaveri Retail India (210 employees) prevents stockouts in India.",
+                        "published_date": today,
+                    }],
+                    "error": None,
+                    "backend": "mock",
+                    "provider_diagnostics": [],
+                }
+            return {
+                "status": "SUCCESS",
+                "results": [{
+                    "title": "Kaveri Retail India expands retail warehouses in India",
+                    "url": "https://www.kaveriretail.in/operations",
+                    "snippet": f"Published {today}. Kaveri Retail India (210 employees) addresses retail stockouts across India.",
+                    "published_date": today,
+                }],
+                "error": None,
+                "backend": "mock",
+                "provider_diagnostics": [],
+            }
+
+        def deterministic_fetch(url):
+            return {
+                "fetch_status": "SUCCESS",
+                "url": url,
+                "text": (
+                    f"Published: {today}. Kaveri Retail India employs 210 employees across retail outlets and warehouses in India "
+                    "modernizing demand forecasting and inventory replenishment. Leadership: Ananya Verma serves as Head of Operations."
+                ),
+                "org_name": "Kaveri Retail India",
+                "legal_name": "Kaveri Retail India",
+                "schema_types": ["Organization"],
+                "published_date": today,
+            }
+
+        t0 = time.monotonic()
+        with patch("sales_agent.llm.ollama_client.requests.post", side_effect=failing_post), \
+             patch("sales_agent.llm.ollama_client.requests.get", side_effect=failing_get), \
+             patch.object(engine.search_tool, "search_with_status", side_effect=deterministic_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=deterministic_fetch):
+            matches = engine.auto_match_companies_for_product(
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                category="all",
+                max_wall_seconds=42.0,
+            )
+        elapsed = time.monotonic() - t0
+
+        # Completes well under 42s, tries each failing provider at most once, and returns genuine grounded lead
+        self.assertLess(elapsed, 5.0)
+        self.assertFalse(client.is_nvidia_available())
+        self.assertFalse(client.is_gemini_available())
+        self.assertFalse(client.is_connected())
+        nv_calls = [c for c in provider_calls if "nvidia.com" in c["url"]]
+        gm_calls = [c for c in provider_calls if "generativelanguage.googleapis.com" in c["url"]]
+        ol_calls = [c for c in provider_calls if "/api/generate" in c["url"]]
+        self.assertEqual(len(nv_calls), 1)
+        self.assertEqual(len(gm_calls), 1)
+        self.assertIn("gemini-3.8-flash", gm_calls[0]["url"])
+        self.assertLessEqual(len(ol_calls), 1)
+        # Verify NVIDIA read timeout was clamped strictly below 25s (<= 5s)
+        self.assertLessEqual(nv_calls[0]["timeout"][1], 5.0)
+        self.assertGreaterEqual(len(matches), 1)
+        self.assertEqual(matches[0]["company"], "Kaveri Retail India")
+        self.assertEqual(matches[0]["qualification_status"], "QUALIFIED")
+        self.assertFalse(matches[0]["source_provenance"]["llm_analysis_used"])
+
+
+class TestDiscoveryPerformanceAndRankingOptimization(unittest.TestCase):
+    """Regression suite for search-provider prioritization, pre-ranking, fair budgets, and timing diagnostics."""
+
+    STOCKPILOT_SETTINGS = TestStockPilotLeadQualityAndVerificationRegression.STOCKPILOT_SETTINGS
+
+    def test_official_website_prioritized_and_bing_decoy_enters_cooldown(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+
+        tool = DuckDuckGoSearchTool(cache_ttl_seconds=0)
+        bing_calls = []
+
+        def fake_ddgs_auto(query, limit, backend_opt="auto"):
+            return [
+                {
+                    "title": "Latest Retail Sector Roundup - Economic Times",
+                    "url": "https://economictimes.indiatimes.com/industry/retail/roundup/123",
+                    "snippet": "Retail news digest.",
+                },
+                {
+                    "title": "Kaveri Mart Retail — About & Warehouses",
+                    "url": "https://www.kaverimart.in/about",
+                    "snippet": "Kaveri Mart Retail operates 35 stores and warehouses across India.",
+                },
+            ], None
+
+        # 1. prefer_official_sources=True prioritizes ddgs official site ahead of news aggregator without wasting RSS calls
+        with patch.object(tool, "_search_urllib", return_value=([], "DuckDuckGo HTTP 202 challenge")), \
+             patch.object(tool, "_search_ddgs_isolated", side_effect=fake_ddgs_auto) as mock_ddgs, \
+             patch.object(tool, "_search_rss_fallback", side_effect=AssertionError("RSS should not run when ddgs already found official site")):
+            res = tool.search_with_status("Retail India warehouse operations", max_results=4, prefer_official_sources=True)
+
+        self.assertEqual(res["status"], "SUCCESS")
+        self.assertEqual(mock_ddgs.call_count, 1)
+        self.assertEqual(res["results"][0]["url"], "https://www.kaverimart.in/about")
+
+        # 2. Repeated off-query Bing HTML decoys trip cooldown after 2 strikes
+        def decoy_bing(query, limit):
+            bing_calls.append(query)
+            return [
+                {"title": "Unrelated Weather Widget", "url": "https://example.com/weather", "snippet": "Forecast today."}
+            ], None
+
+        tool2 = DuckDuckGoSearchTool(cache_ttl_seconds=0)
+        with patch.object(tool2, "_search_urllib", return_value=([], "DuckDuckGo challenge")), \
+             patch.object(tool2, "_search_rss_fallback", return_value=([], "news_rss", None)), \
+             patch.object(tool2, "_search_bing_html", side_effect=decoy_bing), \
+             patch.object(tool2, "_search_ddgs_isolated", return_value=([], None)):
+            tool2.search_with_status("uniquealpha query one", max_results=3)
+            tool2.search_with_status("uniquealpha query two", max_results=3)
+            res3 = tool2.search_with_status("uniquealpha query three", max_results=3)
+
+        self.assertEqual(len(bing_calls), 2)
+        diag3 = {d["provider"]: d for d in res3["provider_diagnostics"]}
+        self.assertEqual(diag3["bing_html"]["status"], "skipped_cooldown")
+
+    def test_candidates_ranked_by_product_relevance_before_stage2_research(self):
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.product_intelligence import extract_product_profile, rank_candidates_by_product_relevance
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+        candidates = [
+            {
+                "name": "Bata Global Enterprise",
+                "company_name": "Bata Global Enterprise",
+                "industry": "Retail",
+                "domain": "",
+                "has_official_domain": False,
+                "source_urls": ["https://news.google.com/rss/articles/bata"],
+                "supporting_evidence": [
+                    {"title": "Bata employs 32,000+ employees globally", "url": "https://news.google.com/rss/articles/bata", "snippet": "Over 32,000+ employees worldwide retail operations."}
+                ],
+            },
+            {
+                "name": "Apex Precision Alloys",
+                "company_name": "Apex Precision Alloys",
+                "industry": "Heavy Metallurgy",
+                "domain": "apexalloys.com",
+                "has_official_domain": True,
+                "domain_verified": True,
+                "source_urls": ["https://apexalloys.com/about"],
+                "supporting_evidence": [
+                    {"title": "Apex Precision Alloys UK", "url": "https://apexalloys.com/about", "snippet": "Headquartered in Manchester, UK manufacturing steel castings."}
+                ],
+            },
+            {
+                "name": "Narmada Fresh Distribution",
+                "company_name": "Narmada Fresh Distribution",
+                "industry": "Wholesale & FMCG Retail",
+                "domain": "narmadafresh.in",
+                "has_official_domain": True,
+                "domain_verified": True,
+                "source_urls": ["https://narmadafresh.in/about"],
+                "supporting_evidence": [
+                    {
+                        "title": "Narmada Fresh Distribution Expands India Warehouses",
+                        "url": "https://narmadafresh.in/about",
+                        "snippet": "220 employees in India modernizing retail & wholesale inventory replenishment to prevent stockouts.",
+                    }
+                ],
+            },
+        ]
+
+        ranked = rank_candidates_by_product_relevance(candidates, profile)
+        self.assertEqual(ranked[0]["name"], "Narmada Fresh Distribution")
+        self.assertGreater(ranked[0]["pre_relevance_score"], ranked[1]["pre_relevance_score"])
+        self.assertLess(ranked[-1]["pre_relevance_score"], ranked[0]["pre_relevance_score"])
+
+        # End-to-end Stage 1 -> Stage 2 researches highest-relevance candidate first
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM())
+        stage2_order = []
+
+        def fake_discover(self_eng_or_comp, *args, **kwargs):
+            return {"status": "NOT_FOUND", "prospects": [], "sources_retrieved": [], "source_provenance": {}}
+
+        def spy_discover(comp_name, **kwargs):
+            stage2_order.append(comp_name)
+            if "narmada" in comp_name.lower():
+                return {
+                    "status": "OK",
+                    "company_name": comp_name,
+                    "company_overview": "Narmada Fresh Distribution operates India FMCG wholesale warehouses (220 employees) tackling stockouts and demand forecasting.",
+                    "domain": "narmadafresh.in",
+                    "website": "https://narmadafresh.in",
+                    "company_identity_verified": True,
+                    "industry": "Wholesale",
+                    "business_activities": ["Retail and wholesale inventory replenishment in India"],
+                    "recent_announcements": [{"title": "Expansion", "url": "https://narmadafresh.in/news", "snippet": "Warehouses expand.", "published_date": today, "verification_tier": "OFFICIAL_WEB"}],
+                    "sources_retrieved": [{"title": "About", "url": "https://narmadafresh.in/about", "snippet": "India 220 employees inventory forecasting stockouts", "published_date": today}],
+                    "prospects": [{"name": "Rohan Kapoor", "designation": "Head of Operations", "source_url": "https://narmadafresh.in/team", "verification_status": "VERIFIED"}],
+                    "source_provenance": {"fetched_webpages": 1, "llm_analysis_used": False, "provider_diagnostics": []},
+                }
+            return {"status": "NOT_FOUND", "prospects": [], "sources_retrieved": [], "source_provenance": {"provider_diagnostics": []}}
+
+        def multi_search(q, max_results=5):
+            return {
+                "status": "SUCCESS",
+                "results": [
+                    {"title": "Bata employs 32,000+ employees globally", "url": "https://news.google.com/rss/articles/bata", "snippet": "Bata Group employs 32,000+ employees in retail globally."},
+                    {"title": "Narmada Fresh Distribution India Warehouses", "url": "https://narmadafresh.in/about", "snippet": "Narmada Fresh Distribution (220 employees) in India expands FMCG wholesale inventory replenishment to reduce stockouts."},
+                ],
+                "backend": "mock",
+                "elapsed_seconds": 0.02,
+                "provider_diagnostics": [{"provider": "mock_web", "query": q, "status": "success", "timed_out": False, "results_count": 2, "elapsed_seconds": 0.02, "error": None}],
+            }
+
+        def multi_fetch(url):
+            return {
+                "fetch_status": "SUCCESS",
+                "url": url,
+                "text": "Narmada Fresh Distribution has 220 employees operating wholesale and retail inventory warehouses in India eliminating stockouts.",
+                "org_name": "Narmada Fresh Distribution",
+                "legal_name": "Narmada Fresh Distribution Pvt Ltd",
+                "schema_types": ["Organization"],
+            }
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=multi_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=multi_fetch), \
+             patch.object(engine, "discover", side_effect=spy_discover):
+            matches = engine.auto_match_companies_for_product(my_product_settings=self.STOCKPILOT_SETTINGS, max_wall_seconds=42.0)
+
+        self.assertTrue(stage2_order)
+        self.assertIn("Narmada Fresh Distribution", stage2_order[0])
+        self.assertGreaterEqual(len(matches), 1)
+        self.assertIn("Narmada Fresh Distribution", matches[0]["company"])
+
+    def test_fair_candidate_budget_allocates_time_across_multiple_candidates_and_records_timings(self):
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM())
+        allocated_budgets = []
+
+        seed_candidates = [
+            {"name": f"Kaveri Retail {i}", "company_name": f"Kaveri Retail {i}", "category": "Retail", "industry": "Retail", "pre_relevance_score": 50 - i, "supporting_evidence": [{"title": f"Kaveri Retail {i}", "url": f"https://kaveriretail{i}.in/about", "snippet": "India retail warehouses"}]}
+            for i in range(1, 6)
+        ]
+
+        def budgeted_discover(comp_name, **kwargs):
+            budget = float(kwargs.get("time_budget_seconds") or 0.0)
+            allocated_budgets.append((comp_name, budget))
+            # Unverified role for #1, verified for #2..#5 -> strict qualification never bypassed
+            is_unverified = comp_name.endswith("1")
+            prospects = (
+                []
+                if is_unverified
+                else [{"name": "Ananya Verma", "designation": "Head of Supply Chain", "source_url": "https://example.in/team", "verification_status": "VERIFIED"}]
+            )
+            return {
+                "status": "OK",
+                "company_name": comp_name,
+                "company_overview": f"{comp_name} operates retail warehouses in India with 180 employees tackling stockouts and demand forecasting.",
+                "domain": f"{comp_name.replace(' ', '').lower()}.in",
+                "website": f"https://{comp_name.replace(' ', '').lower()}.in",
+                "company_identity_verified": not is_unverified,
+                "industry": "Retail",
+                "business_activities": ["Retail warehouse inventory optimization in India"],
+                "recent_announcements": [{"title": "Warehouse Upgrade", "url": f"https://{comp_name.replace(' ', '').lower()}.in/news", "snippet": "Inventory rollout.", "published_date": today, "verification_tier": "OFFICIAL_WEB"}],
+                "sources_retrieved": [{"title": "About", "url": f"https://{comp_name.replace(' ', '').lower()}.in/about", "snippet": "India 180 employees retail inventory replenishment", "published_date": today}],
+                "prospects": prospects,
+                "source_provenance": {
+                    "fetched_webpages": 1,
+                    "llm_analysis_used": False,
+                    "provider_diagnostics": [
+                        {"provider": "ddgs:auto", "query": comp_name, "status": "success", "timed_out": False, "results_count": 2, "elapsed_seconds": 0.15, "error": None}
+                    ],
+                },
+            }
+
+        with patch.object(engine, "_generate_dynamic_candidates_for_product", return_value=seed_candidates) as mock_s1:
+            # Populate baseline diagnostics as Stage 1 normally does
+            engine.last_match_diagnostics = {
+                "status": "OK",
+                "search_status": "SUCCESS",
+                "queries_executed": ["q1"],
+                "evidence_items_count": 5,
+                "pages_fetched": 2,
+                "candidates_found": 5,
+                "excluded_candidates": [],
+                "used_offline_fallback": False,
+                "llm_fallback_reason": "",
+                "timed_out": False,
+                "errors": [],
+                "provider_diagnostics": [],
+                "provider_summary": {},
+                "timing_diagnostics": {
+                    "stage1_total_seconds": 2.5,
+                    "stage1_search_seconds": 1.8,
+                    "stage1_fetch_seconds": 0.6,
+                    "stage1_llm_seconds": 0.0,
+                    "stage1_rank_seconds": 0.1,
+                    "stage2_total_seconds": 0.0,
+                    "per_candidate_timings": [],
+                },
+            }
+            with patch.object(engine, "discover", side_effect=budgeted_discover):
+                matches = engine.auto_match_companies_for_product(my_product_settings=self.STOCKPILOT_SETTINGS, max_wall_seconds=42.0)
+
+        self.assertEqual(mock_s1.call_count, 1)
+        # All 5 candidates evaluated with fair per-candidate budgets (< 9.0s each, never 14.0s monopolization)
+        self.assertEqual(len(allocated_budgets), 5)
+        for comp_name, b_val in allocated_budgets:
+            self.assertGreater(b_val, 3.4)
+            self.assertLessEqual(b_val, 8.5, f"Budget for {comp_name} monopolized Stage 2 time: {b_val}")
+
+        # Verify timing diagnostics populated completely
+        td = engine.last_match_diagnostics["timing_diagnostics"]
+        self.assertEqual(td["max_wall_seconds"], 42.0)
+        self.assertEqual(len(td["per_candidate_timings"]), 5)
+        self.assertIn("ddgs:auto", td["provider_timings"])
+        self.assertIn("avg_elapsed_seconds", td["provider_timings"]["ddgs:auto"])
+
+        # Strict qualification gate: #1 with unverified role/company stays MANUAL_REVIEW; verified #2..#5 QUALIFIED
+        by_comp = {m["company"]: m for m in matches}
+        self.assertEqual(by_comp["Kaveri Retail 1"]["qualification_status"], "MANUAL_REVIEW")
+        self.assertEqual(by_comp["Kaveri Retail 2"]["qualification_status"], "QUALIFIED")
+
+
+class TestOperatorBuyerRelevanceAndVendorExclusion(unittest.TestCase):
+    """Regression tests ensuring Stockarea, Mr. Checkout, Franchise India, headings, and SaaS/3PLs are excluded while genuine India operators qualify."""
+
+    STOCKPILOT_SETTINGS = TestStockPilotLeadQualityAndVerificationRegression.STOCKPILOT_SETTINGS
+
+    def test_excludes_stockarea_mr_checkout_franchise_india_and_headings_while_qualifying_real_retailers(self):
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.product_intelligence import (
+            extract_product_profile,
+            is_non_target_vendor_or_intermediary,
+            is_valid_company_candidate,
+        )
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+
+        # Generic headings & category plurals rejected at name extraction
+        self.assertFalse(is_valid_company_candidate("Upgrade Your Manufacturing Systems"))
+        self.assertFalse(is_valid_company_candidate("Dental Clinics"))
+
+        # Structural vendor/portal/3PL exclusions
+        self.assertIsNotNone(
+            is_non_target_vendor_or_intermediary(
+                "Stockarea",
+                "https://stockarea.io/blogs/3-ways-to-design-your-distribution-network/",
+                "Stockarea is a 3PL and on-demand warehousing digital fulfillment partner for brands.",
+                product_profile=profile,
+            )
+        )
+        self.assertIsNotNone(
+            is_non_target_vendor_or_intermediary(
+                "Franchise India",
+                "https://www.franchiseindia.com/retail",
+                "Franchise India connects franchisors and franchisee business opportunities across India.",
+                product_profile=profile,
+            )
+        )
+        self.assertIsNotNone(
+            is_non_target_vendor_or_intermediary(
+                "Mr. Checkout",
+                "https://mrcheckout.net/distribution-inventory/",
+                "Mr. Checkout is the nation's largest network of direct store delivery distributors across the United States. Submit your product.",
+                product_profile=profile,
+            )
+        )
+        self.assertIsNotNone(
+            is_non_target_vendor_or_intermediary(
+                "CloudWMS Inventory Software",
+                "https://cloudwms.example/pricing",
+                "CloudWMS Inventory Software provides warehouse management system pricing plans. Start free trial.",
+                product_profile=profile,
+            )
+        )
+
+        # Mixed live search evidence containing all noise + two genuine India SMB operating buyers
+        mixed_stage1_results = [
+            {
+                "title": "3 Ways To Design Your Distribution Network - Stockarea",
+                "url": "https://stockarea.io/blogs/3-ways-to-design-your-distribution-network/",
+                "snippet": "Stockarea offers on-demand warehousing and 3PL fulfillment services for brands.",
+                "org_name": "Stockarea",
+            },
+            {
+                "title": "Mr. Checkout Distribution Inventory Portal",
+                "url": "https://mrcheckout.net/distribution-inventory/",
+                "snippet": "The nation's largest network of direct store delivery distributors in the United States.",
+                "org_name": "Mr. Checkout",
+            },
+            {
+                "title": "Top Retail Franchise Opportunities - Franchise India",
+                "url": "https://www.franchiseindia.com/retail/top-franchises",
+                "snippet": "Franchise India portal featuring franchise opportunities and business ideas.",
+                "org_name": "Franchise India",
+            },
+            {
+                "title": "Upgrade Your Manufacturing Systems Today",
+                "url": "https://exampleblog.example/upgrade-manufacturing",
+                "snippet": "Upgrade Your Manufacturing Systems for better efficiency.",
+            },
+            {
+                "title": "Dental Clinics Scaling Appointment Scheduling in Toronto",
+                "url": "https://dentistrynews.example/clinics",
+                "snippet": "Dental Clinics adopt patient booking tools.",
+            },
+            {
+                "title": "Kaveri Fresh Supermarkets India Opens 12 New Retail Stores & Regional Warehouses",
+                "url": "https://www.kaverifresh.in/operations",
+                "snippet": f"Published {today}. Kaveri Fresh Supermarkets India (180 employees) expands retail stores and distribution warehouses in India to eliminate stockouts.",
+                "org_name": "Kaveri Fresh Supermarkets India",
+                "legal_name": "Kaveri Fresh Supermarkets India Pvt Ltd",
+                "schema_types": ["Organization"],
+            },
+            {
+                "title": "Deccan Wholesale Distributors Expands FMCG Warehouse Replenishment in India",
+                "url": "https://www.deccanwholesale.co.in/about",
+                "snippet": f"Published {today}. Deccan Wholesale Distributors (140 employees) operates 3 FMCG distribution warehouses across India.",
+                "org_name": "Deccan Wholesale Distributors",
+                "legal_name": "Deccan Wholesale Distributors Pvt Ltd",
+                "schema_types": ["Organization"],
+            },
+        ]
+
+        pages = {
+            "https://stockarea.io/blogs/3-ways-to-design-your-distribution-network/": {
+                "fetch_status": "SUCCESS",
+                "url": "https://stockarea.io/blogs/3-ways-to-design-your-distribution-network/",
+                "text": "Stockarea is an on-demand warehousing and 3PL fulfillment services partner for brands.",
+                "org_name": "Stockarea",
+            },
+            "https://mrcheckout.net/distribution-inventory/": {
+                "fetch_status": "SUCCESS",
+                "url": "https://mrcheckout.net/distribution-inventory/",
+                "text": "Mr. Checkout operates the nation's largest network of direct store delivery distributors across the United States.",
+                "org_name": "Mr. Checkout",
+            },
+            "https://www.kaverifresh.in/operations": {
+                "fetch_status": "SUCCESS",
+                "url": "https://www.kaverifresh.in/operations",
+                "text": (
+                    f"Published: {today}. Kaveri Fresh Supermarkets India employs 180 employees operating 45 grocery retail stores "
+                    "and regional warehouses across India modernizing demand forecasting and automated replenishment to prevent stockouts. "
+                    "Leadership: Ananya Verma is Head of Supply Chain at Kaveri Fresh Supermarkets India."
+                ),
+                "org_name": "Kaveri Fresh Supermarkets India",
+                "legal_name": "Kaveri Fresh Supermarkets India Pvt Ltd",
+                "schema_types": ["Organization"],
+                "published_date": today,
+            },
+            "https://www.deccanwholesale.co.in/about": {
+                "fetch_status": "SUCCESS",
+                "url": "https://www.deccanwholesale.co.in/about",
+                "text": (
+                    f"Published: {today}. Deccan Wholesale Distributors employs 140 employees across FMCG wholesale warehouses and retail "
+                    "distribution centers in India eliminating stockouts and manual inventory tracking. "
+                    "Executive Team: Vikram Nair serves as Inventory Manager at Deccan Wholesale Distributors."
+                ),
+                "org_name": "Deccan Wholesale Distributors",
+                "legal_name": "Deccan Wholesale Distributors Pvt Ltd",
+                "schema_types": ["Organization"],
+                "published_date": today,
+            },
+        }
+
+        def routed_search(q, max_results=5):
+            ql = q.lower()
+            if "kaveri" in ql:
+                return {"status": "SUCCESS", "results": [mixed_stage1_results[5]], "backend": "mock", "provider_diagnostics": []}
+            if "deccan" in ql:
+                return {"status": "SUCCESS", "results": [mixed_stage1_results[6]], "backend": "mock", "provider_diagnostics": []}
+            return {"status": "SUCCESS", "results": mixed_stage1_results, "backend": "mock", "provider_diagnostics": []}
+
+        stage2_companies = []
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM())
+        orig_discover = engine.discover
+
+        def spy_discover(comp_name, **kwargs):
+            stage2_companies.append(comp_name)
+            return orig_discover(comp_name, **kwargs)
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=routed_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=lambda u: pages.get(u, {"fetch_status": "FAILED", "url": u, "text": ""})), \
+             patch.object(engine, "discover", side_effect=spy_discover):
+            matches = engine.auto_match_companies_for_product(my_product_settings=self.STOCKPILOT_SETTINGS, max_wall_seconds=42.0)
+
+        # Verify Stockarea, Mr. Checkout, Franchise India, Dental Clinics, and Upgrade heading NEVER reached Stage 2
+        s2_low = " | ".join(stage2_companies).lower()
+        for banned in ("stockarea", "mr. checkout", "franchise india", "dental clinic", "upgrade your manufacturing"):
+            self.assertNotIn(banned, s2_low, f"Excluded candidate '{banned}' should have been blocked before Stage 2")
+
+        matched_names = {m["company"] for m in matches}
+        self.assertTrue(any("Kaveri Fresh" in n for n in matched_names))
+        self.assertTrue(any("Deccan Wholesale" in n for n in matched_names))
+        for m in matches:
+            self.assertEqual(m["qualification_status"], "QUALIFIED")
+            self.assertTrue(m["buyer_verified"])
+            self.assertTrue(m["company_verified"])
+
+    def test_requires_operating_evidence_and_preserves_size_and_role_requirements(self):
+        from sales_agent.search.product_intelligence import extract_product_profile, score_company_fit
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+
+        # Company claiming retail India in name but ZERO physical store/warehouse/inventory operating evidence
+        non_operating = {
+            "company_name": "Vastra Concept Holdings India",
+            "company_overview": "Vastra Concept Holdings India is an investment holding group in Mumbai releasing quarterly commentary.",
+            "domain": "vastraconcept.in",
+            "website": "https://vastraconcept.in",
+            "industry": "Retail",
+            "company_identity_verified": True,
+            "sources_retrieved": [{"title": "About", "url": "https://vastraconcept.in/about", "published_date": today}],
+            "recent_announcements": [],
+            "prospects": [{"name": "Riya Sen", "designation": "Head of Supply Chain", "verification_status": "VERIFIED", "source_url": "https://vastraconcept.in/team"}],
+            "source_provenance": {"fetched_webpages": 1},
+        }
+        fit_no_ops = score_company_fit(non_operating, profile["main_features"], product_profile=profile)
+        self.assertFalse(fit_no_ops["has_operating_evidence"])
+        self.assertTrue(fit_no_ops["requires_operating_evidence"])
+        self.assertLessEqual(fit_no_ops["overall_qualification_score"], 25)
+
+        # Genuine operator outside employee band (25,000 employees) -> size_mismatch still enforced
+        oversized = {
+            "company_name": "MegaMart Retail India Ltd",
+            "company_overview": "MegaMart Retail India Ltd operates 1200 retail stores and warehouses across India employing 25,000 employees tackling stockouts.",
+            "domain": "megamartretail.in",
+            "website": "https://megamartretail.in",
+            "industry": "Retail",
+            "company_identity_verified": True,
+            "sources_retrieved": [{"title": "About", "url": "https://megamartretail.in/about", "published_date": today}],
+            "recent_announcements": [],
+            "prospects": [{"name": "Karan Mehta", "designation": "Head of Supply Chain", "verification_status": "VERIFIED", "source_url": "https://megamartretail.in/team"}],
+            "source_provenance": {"fetched_webpages": 1},
+        }
+        fit_big = score_company_fit(oversized, profile["main_features"], product_profile=profile)
+        self.assertTrue(fit_big["size_mismatch"])
+        self.assertLess(fit_big["overall_qualification_score"], 60)
+
+    def test_strict_wall_clock_deadline_prevents_trailing_work_beyond_cap(self):
+        import time
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM())
+
+        def slow_search(q, max_results=5):
+            time.sleep(0.9)
+            return {
+                "status": "SUCCESS",
+                "results": [
+                    {
+                        "title": "Kaveri Retail India Warehouses",
+                        "url": "https://www.kaveriretail.in/about",
+                        "snippet": f"Published {today}. Kaveri Retail India operates stores and warehouses in India managing inventory.",
+                    }
+                ],
+                "backend": "mock",
+                "provider_diagnostics": [{"provider": "mock", "query": q, "status": "success", "timed_out": False, "results_count": 1, "elapsed_seconds": 0.9, "error": None}],
+            }
+
+        def slow_fetch(url):
+            time.sleep(0.9)
+            return {
+                "fetch_status": "SUCCESS",
+                "url": url,
+                "text": "Kaveri Retail India (150 employees) operates retail stores and warehouses in India.",
+                "org_name": "Kaveri Retail India",
+                "schema_types": ["Organization"],
+            }
+
+        t0 = time.monotonic()
+        with patch.object(engine.search_tool, "search_with_status", side_effect=slow_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=slow_fetch):
+            engine.auto_match_companies_for_product(my_product_settings=self.STOCKPILOT_SETTINGS, max_wall_seconds=1.6)
+        elapsed = time.monotonic() - t0
+
+        self.assertLessEqual(elapsed, 1.9, f"Pipeline trailed significantly past wall deadline: {elapsed:.2f}s vs 1.6s")
+        self.assertTrue(engine.last_match_diagnostics["timed_out"])
+
+    def test_stackexchange_and_truncated_ellipsis_noise_excluded(self):
+        from sales_agent.search.product_intelligence import (
+            extract_companies_from_evidence,
+            extract_product_profile,
+            is_aggregator_domain,
+            is_valid_company_candidate,
+        )
+
+        self.assertTrue(is_aggregator_domain("politics.stackexchange.com"))
+        self.assertTrue(is_aggregator_domain("history.stackexchange.com"))
+        self.assertTrue(is_aggregator_domain("stackoverflow.com"))
+        self.assertFalse(is_valid_company_candidate("Politics"))
+        self.assertFalse(is_valid_company_candidate("History"))
+        self.assertFalse(is_valid_company_candidate("History Stack ..."))
+        self.assertFalse(is_valid_company_candidate("Retail Expansion ..."))
+
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+        extracted = extract_companies_from_evidence(
+            evidence_items=[
+                {
+                    "title": "Why do retail tariffs matter? - Politics Stack Exchange",
+                    "url": "https://politics.stackexchange.com/questions/91000/tariffs-retail",
+                    "snippet": "Politics discussion on retail policy and global trade.",
+                },
+                {
+                    "title": "History of spice wholesale trade - History Stack ...",
+                    "url": "https://history.stackexchange.com/questions/55123/spice-wholesale",
+                    "snippet": "Historical supply routes and merchant guilds.",
+                },
+            ],
+            product_profile=profile,
+        )
+        self.assertEqual(extracted, [])
+
+        # Company cited in news.google.com without owning the news domain must NOT be excluded as a publisher
+        from sales_agent.search.product_intelligence import score_company_fit
+        cited_retailer = {
+            "company_name": "Kaveri Retail Store Chain",
+            "company_overview": "Kaveri Retail Store Chain operates 12 retail stores in Pune, India.",
+            "domain": "",
+            "website": "",
+            "industry": "Retail",
+            "sources_retrieved": [
+                {
+                    "title": "Kaveri Retail Store Chain expands stores in India",
+                    "url": "https://news.google.com/rss/articles/example-kaveri",
+                    "snippet": "Operating 12 retail stores in Pune, India.",
+                    "published_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                }
+            ],
+            "prospects": [],
+        }
+        fit_cited = score_company_fit(cited_retailer, profile["main_features"], product_profile=profile)
+        self.assertFalse(fit_cited.get("excluded"), f"News citation wrongly excluded company: {fit_cited.get('exclusion_reason')}")
+        self.assertFalse(fit_cited.get("company_identity_verified"))
+
+        # Entity whose OWN domain is an aggregator MUST still be excluded
+        own_agg = dict(cited_retailer, domain="retail4growth.com", website="https://retail4growth.com")
+        fit_agg = score_company_fit(own_agg, profile["main_features"], product_profile=profile)
+        self.assertTrue(fit_agg.get("excluded"))
+
+    def test_expanding_india_retail_operator_scores_operational_alignment_while_nimida_stays_zero(self):
+        from sales_agent.search.product_intelligence import extract_product_profile, score_company_fit
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+
+        # Genuine expanding India retail/footwear operator whose pages highlight stores/showrooms without SaaS jargon
+        retail_operator_unverified_buyer = {
+            "company_name": "Gaurik Retail India",
+            "company_overview": "Gaurik Retail India operates 45 retail stores and apparel footwear showrooms across India.",
+            "domain": "gaurikretail.in",
+            "website": "https://gaurikretail.in",
+            "industry": "Retail",
+            "company_identity_verified": True,
+            "sources_retrieved": [
+                {
+                    "title": "Gaurik Retail India plans to expand footwear retail footprint across India",
+                    "url": "https://gaurikretail.in/about-us",
+                    "snippet": "Operating 45 multi-brand retail stores, showrooms, apparel and footwear merchandise across India.",
+                    "published_date": today,
+                }
+            ],
+            "recent_announcements": [
+                {
+                    "date": today,
+                    "title": "Gaurik Retail India to expand footwear retail footprint across India",
+                    "url": "https://gaurikretail.in/about-us",
+                    "snippet": "Opening new retail stores and showrooms across tier-1 and tier-2 Indian cities.",
+                }
+            ],
+            "prospects": [],
+            "source_provenance": {"fetched_webpages": 2},
+        }
+        fit_unverified = score_company_fit(
+            retail_operator_unverified_buyer, profile["main_features"], product_profile=profile
+        )
+        self.assertTrue(fit_unverified["has_operating_evidence"])
+        self.assertGreater(fit_unverified["score_breakdown"]["problem_relevance"]["score"], 0)
+        self.assertGreater(fit_unverified["score_breakdown"]["product_capability_match"]["score"], 0)
+        self.assertGreaterEqual(fit_unverified["company_fit_score"], 60)
+        self.assertFalse(fit_unverified["buyer_verified"])
+        self.assertLessEqual(fit_unverified["overall_qualification_score"], 55)
+
+        # With verified target headcount (180 employees) and relevant operations buyer -> >= 60 qualified
+        retail_operator_verified = {
+            **retail_operator_unverified_buyer,
+            "company_overview": "Gaurik Retail India (180 employees) operates 45 retail stores and apparel footwear showrooms across India.",
+            "prospects": [
+                {
+                    "name": "Amitabh Kapoor",
+                    "designation": "Head of Supply Chain",
+                    "verification_status": "VERIFIED",
+                    "source_url": "https://gaurikretail.in/team",
+                }
+            ],
+        }
+        fit_verified = score_company_fit(
+            retail_operator_verified, profile["main_features"], product_profile=profile
+        )
+        self.assertTrue(fit_verified["buyer_verified"])
+        self.assertGreaterEqual(fit_verified["overall_qualification_score"], 60)
+        self.assertIn(fit_verified["confidence_label"], ("MEDIUM", "HIGH"))
+
+        # Non-operating holding firm (Nimida Group) MUST remain Problem 0/20 & Capability 0/20
+        nimida_holding = {
+            "company_name": "Nimida Group",
+            "company_overview": "Nimida Group is an investment holding group in India.",
+            "domain": "nimidagroup.in",
+            "website": "https://nimidagroup.in",
+            "industry": "Financial Holding",
+            "company_identity_verified": True,
+            "sources_retrieved": [{"title": "About Nimida Group", "url": "https://nimidagroup.in/about", "published_date": today}],
+            "recent_announcements": [],
+            "prospects": [{"name": "Rajesh Sharma", "designation": "Founder", "verification_status": "VERIFIED", "source_url": "https://nimidagroup.in/about"}],
+            "source_provenance": {"fetched_webpages": 1},
+        }
+        fit_nimida = score_company_fit(nimida_holding, profile["main_features"], product_profile=profile)
+        self.assertFalse(fit_nimida["has_operating_evidence"])
+        self.assertEqual(fit_nimida["score_breakdown"]["problem_relevance"]["score"], 0)
+        self.assertEqual(fit_nimida["score_breakdown"]["product_capability_match"]["score"], 0)
+        self.assertLess(fit_nimida["overall_qualification_score"], 60)
+
+    def test_zhihu_and_qa_forum_domains_excluded_from_fallback_results(self):
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.product_intelligence import is_qa_or_forum_url
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        tool = DuckDuckGoSearchTool(cache_ttl_seconds=0)
+        raw_ddgs = [
+            {"title": "Zhihu discussion", "url": "https://www.zhihu.com/question/2054944550", "snippet": "Random forum answer"},
+            {"title": "Baidu Zhidao", "url": "https://zhidao.baidu.com/question/12345.html", "snippet": "Forum Q&A"},
+            {"title": "Quora question", "url": "https://www.quora.com/What-is-inventory", "snippet": "Q&A post"},
+            {"title": "Reddit post", "url": "https://www.reddit.com/r/supplychain/comments/abc", "snippet": "Thread"},
+            {"title": "StackOverflow", "url": "https://stackoverflow.com/questions/99999/test", "snippet": "Code Q&A"},
+            {"title": "DiaRose Retail India", "url": "https://diarose.in/about", "snippet": "DiaRose retail jewellery stores in India."},
+        ]
+        with patch.object(tool, "_search_urllib", return_value=([], "HTTP 202")), \
+             patch.object(tool, "_search_rss_fallback", return_value=([], "news_rss", None)), \
+             patch.object(tool, "_search_bing_html", return_value=([], "blocked")), \
+             patch.object(tool, "_search_ddgs_isolated", return_value=(raw_ddgs, None)):
+            res = tool.search_with_status("DiaRose Head of Supply Chain", max_results=6)
+
+        self.assertEqual(res["status"], "SUCCESS")
+        returned_urls = [r["url"] for r in res["results"]]
+        self.assertEqual(returned_urls, ["https://diarose.in/about"])
+        for rurl in returned_urls:
+            self.assertFalse(is_qa_or_forum_url(rurl))
+
+        # Secondary queries in discover() must also never pollute source_urls with Zhihu/Q&A
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM())
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        def sec_qa_search(q, max_results=4):
+            ql = q.lower()
+            if "official website" in ql or "company overview" in ql:
+                return {
+                    "status": "SUCCESS",
+                    "results": [{"title": "DiaRose About", "url": "https://diarose.in/about", "snippet": f"Published {today}. DiaRose operates retail stores across India."}],
+                    "backend": "yahoo",
+                }
+            return {
+                "status": "SUCCESS",
+                "results": [
+                    {"title": "Zhihu leak", "url": "https://www.zhihu.com/question/987654", "snippet": "DiaRose forum noise"},
+                    {"title": "Quora leak", "url": "https://www.quora.com/How-is-DiaRose", "snippet": "DiaRose Q&A"},
+                ],
+                "backend": "mock",
+            }
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=sec_qa_search), \
+             patch.object(SafeWebFetcher, "fetch_page", return_value={
+                 "fetch_status": "SUCCESS",
+                 "url": "https://diarose.in/about",
+                 "text": f"Published: {today}. DiaRose operates 15 retail stores across India.",
+                 "org_name": "DiaRose",
+                 "schema_types": ["Organization"],
+             }):
+            disc = engine.discover("DiaRose", my_product_settings=self.STOCKPILOT_SETTINGS, deep_search=False, use_llm=False, allow_reference_fallback=False)
+
+        for u in disc.get("source_urls", []):
+            self.assertFalse(is_qa_or_forum_url(u), f"Q&A URL leaked into source_urls: {u}")
+
+    def test_official_website_prioritized_verified_before_scoring(self):
+        from sales_agent.search.discovery import CompanyDiscoveryEngine, score_source_authority
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        # Trade news articles must score strictly lower than the company's own official domain
+        news_score = score_source_authority(
+            {"url": "https://www.retail4growth.com/news/diarose-plans-retail-expansion-leadership-8312", "title": "DiaRose Leadership & Expansion News"},
+            "DiaRose",
+        )
+        official_score = score_source_authority(
+            {"url": "https://diarose.in/", "title": "DiaRose Fine Jewellery"},
+            "DiaRose",
+        )
+        self.assertGreater(official_score, news_score)
+
+        # News-seeded discovery resolves official website BEFORE scoring & verification
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM())
+        news_seed = [{
+            "title": "DiaRose plans retail expansion to 15-20 stores across India",
+            "url": "https://www.retail4growth.com/news/diarose-plans-retail-expansion-8312",
+            "snippet": f"Published {today}. DiaRose retail store expansion across India.",
+        }]
+        queries_seen = []
+
+        def staged_search(q, max_results=4):
+            queries_seen.append(q)
+            if "official website" in q.lower():
+                return {
+                    "status": "SUCCESS",
+                    "results": [{"title": "DiaRose Official Website", "url": "https://diarose.in/about", "snippet": "DiaRose operates retail showrooms in India."}],
+                    "backend": "yahoo",
+                }
+            return {
+                "status": "SUCCESS",
+                "results": news_seed,
+                "backend": "news_rss",
+            }
+
+        def staged_fetch(url):
+            if "diarose.in" in url:
+                return {
+                    "fetch_status": "SUCCESS",
+                    "url": url,
+                    "text": f"Published: {today}. DiaRose operates 15 retail stores and showrooms across India managing jewellery merchandise.",
+                    "org_name": "DiaRose",
+                    "legal_name": "DiaRose India Pvt Ltd",
+                    "schema_types": ["Organization"],
+                }
+            return {
+                "fetch_status": "SUCCESS",
+                "url": url,
+                "text": f"Published: {today}. Trade press coverage of DiaRose expansion.",
+            }
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=staged_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=staged_fetch):
+            disc = engine.discover(
+                "DiaRose",
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                deep_search=False,
+                use_llm=False,
+                allow_reference_fallback=False,
+                seed_evidence=news_seed,
+            )
+
+        self.assertTrue(any("official website" in q.lower() for q in queries_seen))
+        self.assertEqual(disc["domain"], "diarose.in")
+        self.assertEqual(disc["website"], "https://diarose.in")
+        self.assertTrue(disc["company_identity_verified"])
+        self.assertGreaterEqual(disc["source_provenance"]["fetched_company_webpages"], 1)
+
+        # If official website cannot be fetched, fetching ONLY news must NOT verify company identity
+        def news_only_fetch(url):
+            if "diarose.in" in url:
+                return {"fetch_status": "FAILED", "url": url, "text": ""}
+            return {"fetch_status": "SUCCESS", "url": url, "text": f"Published: {today}. Trade news only."}
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=staged_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=news_only_fetch):
+            disc_unverified = engine.discover(
+                "DiaRose",
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                deep_search=False,
+                use_llm=False,
+                allow_reference_fallback=False,
+                seed_evidence=news_seed,
+            )
+        self.assertFalse(disc_unverified["company_identity_verified"])
+
+    def test_preserve_original_urls_and_distinguish_company_vs_news_evidence(self):
+        from sales_agent.search.product_intelligence import (
+            classify_source_evidence_type,
+            extract_product_profile,
+            score_company_fit,
+        )
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+        self.assertEqual(classify_source_evidence_type("https://deccanwholesale.in/about", "deccanwholesale.in", "Deccan Wholesale"), "company_website")
+        self.assertEqual(classify_source_evidence_type("https://www.retail4growth.com/news/deccan", "deccanwholesale.in", "Deccan Wholesale"), "news_citation")
+        self.assertEqual(classify_source_evidence_type("https://www.zhihu.com/question/123", "deccanwholesale.in", "Deccan Wholesale"), "qa_forum")
+
+        comp_data = {
+            "company_name": "Deccan Wholesale",
+            "company_overview": "Deccan Wholesale operates FMCG distribution warehouses in India.",
+            "domain": "deccanwholesale.in",
+            "website": "https://deccanwholesale.in",
+            "company_identity_verified": True,
+            "industry": "Wholesale",
+            "sources_retrieved": [
+                {
+                    "title": "Deccan Wholesale About",
+                    "url": "https://deccanwholesale.in/about",
+                    "original_url": "https://deccanwholesale.in/about?utm_source=search",
+                    "fetched_excerpt": f"Published: {today}. Operating 8 warehouses across India addressing stockouts and inventory tracking.",
+                },
+                {
+                    "title": "Deccan Wholesale opens new warehouse in Hyderabad",
+                    "url": "https://www.retail4growth.com/news/deccan-warehouse-expansion",
+                    "fetched_excerpt": f"Published: {today}. Press citation covering warehouse expansion in India.",
+                },
+            ],
+            "recent_announcements": [
+                {
+                    "title": "Deccan Wholesale opens new warehouse in Hyderabad",
+                    "url": "https://www.retail4growth.com/news/deccan-warehouse-expansion",
+                    "snippet": f"Published: {today}. Deccan Wholesale opens distribution warehouse to cut stockouts.",
+                    "published_date": today,
+                    "verification_tier": "VERIFIED_ARTICLE",
+                    "is_verified_fact": True,
+                }
+            ],
+            "prospects": [],
+            "source_provenance": {"fetched_webpages": 2},
+        }
+        fit = score_company_fit(comp_data, profile["main_features"], product_profile=profile)
+        self.assertEqual(fit["company_evidence_count"], 1)
+        self.assertEqual(fit["news_citation_count"], 1)
+        self.assertIn("company_website=1", fit["score_breakdown"]["evidence_quality"]["reason"])
+        self.assertIn("news_citation=1", fit["score_breakdown"]["evidence_quality"]["reason"])
+        self.assertEqual(len(fit["news_citations"]), 1)
+        self.assertEqual(fit["news_citations"][0]["source_category"], "news_citation")
+
+    def test_unverified_or_non_target_person_never_treated_as_decision_maker(self):
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.product_intelligence import extract_product_profile, score_company_fit
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+        base_co = {
+            "company_name": "Kaveri Retail India",
+            "company_overview": "Kaveri Retail India operates 15 retail stores and warehouses across India with 120 employees reducing stockouts.",
+            "domain": "kaveriretail.in",
+            "website": "https://kaveriretail.in",
+            "industry": "Retail",
+            "company_identity_verified": True,
+            "sources_retrieved": [{"title": "About", "url": "https://kaveriretail.in/about", "published_date": today}],
+            "recent_announcements": [],
+            "source_provenance": {"fetched_webpages": 1},
+        }
+
+        # (a) Unverified / empty verification_status / ROLE_NOT_VERIFIED must earn 0 buyer points
+        for bad_stat in ("", "UNVERIFIED", "ROLE_NOT_VERIFIED", "CONFLICTING_SOURCES"):
+            fit_unv = score_company_fit(
+                {**base_co, "prospects": [{"name": "Shubham Khandelwal", "designation": "Head of Supply Chain", "verification_status": bad_stat, "source_url": "https://kaveriretail.in/team"}]},
+                profile["main_features"],
+                product_profile=profile,
+            )
+            self.assertEqual(fit_unv["score_breakdown"]["decision_maker_relevance"]["score"], 0)
+            self.assertEqual(fit_unv["decision_maker_fit_score"], 0)
+            self.assertFalse(fit_unv["buyer_verified"])
+
+        # (b) Evidence only from Q&A forum / job board earns 0 buyer points
+        fit_qa_dm = score_company_fit(
+            {**base_co, "prospects": [{"name": "Aman Verma", "designation": "Head of Supply Chain", "verification_status": "VERIFIED", "source_url": "https://www.zhihu.com/question/12345"}]},
+            profile["main_features"],
+            product_profile=profile,
+        )
+        self.assertEqual(fit_qa_dm["score_breakdown"]["decision_maker_relevance"]["score"], 0)
+        self.assertEqual(fit_qa_dm["decision_maker_fit_score"], 0)
+        self.assertFalse(fit_qa_dm["buyer_verified"])
+
+        # (c) Off-role contact (Director / Co-founder when StockPilot targets Ops/Supply Chain roles)
+        # MUST NOT inflate overall score or populate prospect_name with unverified buyer
+        fit_off_role = score_company_fit(
+            {**base_co, "prospects": [{"name": "Shubham Khandelwal", "designation": "Co-founder", "verification_status": "VERIFIED", "source_url": "https://www.retail4growth.com/news/kaveri"}]},
+            profile["main_features"],
+            product_profile=profile,
+        )
+        fit_no_dm = score_company_fit(
+            {**base_co, "prospects": []},
+            profile["main_features"],
+            product_profile=profile,
+        )
+        self.assertFalse(fit_off_role["buyer_verified"])
+        self.assertEqual(fit_off_role["decision_maker_fit_score"], 0)
+        self.assertEqual(fit_off_role["overall_qualification_score"], fit_no_dm["overall_qualification_score"])
+        self.assertLessEqual(fit_off_role["overall_qualification_score"], 55)
+
+        engine = CompanyDiscoveryEngine(ollama=_OfflineMockLLM())
+
+        def single_co_search(q, max_results=4):
+            return {
+                "status": "SUCCESS",
+                "results": [{
+                    "title": "DiaRose expansion",
+                    "url": "https://www.retail4growth.com/news/diarose-expansion-8312",
+                    "snippet": f"Published {today}. Shubham Khandelwal - Director at DiaRose plans 20 retail stores across India.",
+                }],
+                "backend": "news_rss",
+            }
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=single_co_search), \
+             patch.object(SafeWebFetcher, "fetch_page", return_value={
+                 "fetch_status": "SUCCESS",
+                 "url": "https://www.retail4growth.com/news/diarose-expansion-8312",
+                 "text": f"Published: {today}. Shubham Khandelwal, Director, DiaRose said DiaRose plans retail expansion to 20 retail stores across India.",
+             }):
+            matches = engine.auto_match_companies_for_product(
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                custom_companies=["DiaRose"],
+                max_wall_seconds=10.0,
+            )
+
+        self.assertEqual(len(matches), 1)
+        m = matches[0]
+        self.assertFalse(m["buyer_verified"])
+        self.assertEqual(m["decision_maker_fit_score"], 0)
+        self.assertEqual(m["prospect_name"], "Executive Contact Unverified")
+        self.assertEqual(m["qualification_status"], "MANUAL_REVIEW")
+
+    def test_savex_distribution_evidence_and_no_onmobile_partners_split(self):
+        from sales_agent.search.product_intelligence import (
+            assess_operating_buyer_evidence,
+            extract_companies_from_evidence,
+            extract_product_profile,
+            score_company_fit,
+        )
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+
+        # 1. Partnership headline must NOT fabricate "OnMobile Partners"
+        extracted = extract_companies_from_evidence(
+            evidence_items=[{
+                "title": "OnMobile Partners with Savex Technologies to Expand ONMO+ Smart Console Distribution",
+                "url": "https://news.google.com/rss/articles/onmobile-savex-example",
+                "snippet": "Published today. OnMobile Partners with Savex Technologies across Mumbai and pan-India distribution channels.",
+            }],
+            product_profile=profile,
+        )
+        extracted_names = [c["name"] for c in extracted]
+        self.assertNotIn("OnMobile Partners", extracted_names)
+        self.assertIn("Savex Technologies", extracted_names)
+
+        # 2. Savex Technologies verified Indian distribution footprint (stocking locations, sales offices, ICT distribution)
+        savex_doc = {
+            "company_name": "Savex Technologies",
+            "company_overview": "Your trusted ICT distribution partner headquartered in Mumbai with 107 sales offices and 42 stocking locations across India serving channel partners.",
+            "domain": "savex.in",
+            "website": "https://savex.in",
+            "industry": "Distribution, Wholesale",
+            "company_identity_verified": True,
+            "sources_retrieved": [{
+                "title": "Savex Technologies - About",
+                "url": "https://savex.in/",
+                "fetched_excerpt": "ICT distributor with 107 sales offices, 42 stocking locations across India, pan-India distribution to 12,000 channel partners and resellers.",
+                "published_date": today,
+            }],
+            "recent_announcements": [],
+            "prospects": [],
+            "source_provenance": {"fetched_webpages": 1, "fetched_company_webpages": 1},
+        }
+        op_ev = assess_operating_buyer_evidence(savex_doc["company_overview"], profile)
+        self.assertTrue(op_ev["has_operating_evidence"])
+        self.assertTrue(any(s in op_ev["operating_signals"] for s in ("stocking locations", "sales offices", "ict distribution")))
+
+        fit_savex = score_company_fit(savex_doc, profile["main_features"], product_profile=profile)
+        self.assertTrue(fit_savex["has_operating_evidence"])
+        self.assertGreaterEqual(fit_savex["company_fit_score"], 60)
+        self.assertEqual(fit_savex["score_breakdown"]["geographic_fit"]["score"], 10)
+        self.assertGreater(fit_savex["score_breakdown"]["industry_match"]["score"], 0)
+
+        # 3. Telecom vendor OnMobile lacks retail/wholesale/stocking operating evidence
+        onmobile_doc = {
+            "company_name": "OnMobile",
+            "company_overview": "OnMobile builds mobile gaming, cloud ringback tones and telecom content services in India.",
+            "domain": "onmobile.com",
+            "website": "https://onmobile.com",
+            "industry": "Telecom",
+            "company_identity_verified": True,
+            "sources_retrieved": [{"title": "OnMobile", "url": "https://onmobile.com/", "fetched_excerpt": "Mobile gaming and ringback tone services.", "published_date": today}],
+            "recent_announcements": [],
+            "prospects": [],
+            "source_provenance": {"fetched_webpages": 1, "fetched_company_webpages": 1},
+        }
+        fit_onm = score_company_fit(onmobile_doc, profile["main_features"], product_profile=profile)
+        self.assertFalse(fit_onm["has_operating_evidence"])
+        self.assertLessEqual(fit_onm["overall_qualification_score"], 25)
+
+    def test_inc5_indian_cities_and_store_count_geo_match(self):
+        from sales_agent.search.product_intelligence import extract_product_profile, score_company_fit
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        profile = extract_product_profile(self.STOCKPILOT_SETTINGS)
+
+        # Headline & meta name Indian cities + stores ("Goa, Coimbatore, Kozhikode, Kolkata, Bengaluru") without literal word "India"
+        inc5_doc = {
+            "company_name": "INC.5",
+            "company_overview": "As part of expansion plans, INC.5 is opening 10 stores this quarter, entering Goa, Coimbatore and Kozhikode, adding two stores in Kolkata and Bengaluru, and planning 40-50 stores annually.",
+            "domain": "",
+            "website": "",
+            "industry": "Unknown / Unverified",
+            "company_identity_verified": False,
+            "sources_retrieved": [{
+                "title": "INC.5 Opens 100th Store, Targets Rs 750 Crore Revenue in 3-4 Years",
+                "url": "https://retail.economictimes.indiatimes.com/news/apparel-fashion/inc-5-opens-100th-store/136818322",
+                "fetched_excerpt": "Opening 10 stores across Goa, Coimbatore, Kozhikode, Kolkata and Bengaluru while accelerating online business.",
+                "published_date": today,
+            }],
+            "recent_announcements": [{
+                "title": "INC.5 Opens 100th Store",
+                "url": "https://retail.economictimes.indiatimes.com/news/apparel-fashion/inc-5-opens-100th-store/136818322",
+                "snippet": "Opening 10 stores this quarter across Goa, Coimbatore and Bengaluru.",
+                "published_date": today,
+                "verification_tier": "VERIFIED_ARTICLE",
+                "is_verified_fact": True,
+            }],
+            "prospects": [],
+            "source_provenance": {"fetched_webpages": 1, "fetched_company_webpages": 0},
+        }
+        fit_inc5 = score_company_fit(inc5_doc, profile["main_features"], product_profile=profile)
+        self.assertEqual(fit_inc5["score_breakdown"]["geographic_fit"]["score"], 10)
+        self.assertGreater(fit_inc5["score_breakdown"]["industry_match"]["score"], 0)
+        self.assertTrue(fit_inc5["has_operating_evidence"])
+        # Unverified domain & unverified buyer must NEVER auto-qualify
+        self.assertLessEqual(fit_inc5["overall_qualification_score"], 49)
+
+    def test_stage1_prioritizes_smb_official_sites_blocks_3pl_academic_and_preserves_fetch_budget(self):
+        import time
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.product_intelligence import (
+            extract_product_profile,
+            generate_product_discovery_queries,
+            is_job_board_or_directory_url,
+            is_market_report_or_directory_page,
+            is_non_target_vendor_or_intermediary,
+        )
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        prof = extract_product_profile(self.STOCKPILOT_SETTINGS)
+
+        # Query generation handles BOTH extracted profile AND raw settings cleanly (no single-char slicing)
+        qs_prof = generate_product_discovery_queries(prof, max_queries=5)
+        qs_raw = generate_product_discovery_queries(self.STOCKPILOT_SETTINGS, max_queries=5)
+        for q_set in (qs_prof, qs_raw):
+            self.assertEqual(len(q_set), 5)
+            for q in q_set:
+                self.assertGreater(len(q.split()), 4)
+                self.assertIn("India", q)
+        self.assertTrue(any("-top" in q for q in qs_prof))
+
+        # Academic portals (.ac.in / EICTA), student essay sites (UKEssays), editorial headlines,
+        # and freight/transportation/3PL carriers (Yusen/Patel/Specialized Transportation) excluded before Stage 2
+        from sales_agent.search.product_intelligence import is_valid_company_candidate, is_aggregator_domain
+        self.assertTrue(is_market_report_or_directory_page("https://www.eicta.iitk.ac.in/knowledge-hub/supply-chain/scope", "Scope of Supply Chain"))
+        self.assertTrue(is_market_report_or_directory_page("https://www.ukessays.com/essays/marketing/pantaloon-retail-indias-leading-retailers-marketing-essay.php", "Pantaloon Retail Essay"))
+        self.assertFalse(is_valid_company_candidate("UKEssays.com"))
+        self.assertFalse(is_valid_company_candidate("Modes Reshaping Indian Logistics"))
+        self.assertFalse(is_valid_company_candidate("Pantaloons Official Online Store"))
+        self.assertFalse(is_valid_company_candidate("Official Website (indiaretailjobs.com)"))
+        self.assertFalse(is_valid_company_candidate("India Retail Biz"))
+        self.assertTrue(is_aggregator_domain("indiamart.com"))
+        self.assertTrue(is_aggregator_domain("tradewheel.com"))
+        self.assertTrue(is_aggregator_domain("tradeindia.com"))
+        self.assertTrue(is_aggregator_domain("justdial.com"))
+        self.assertFalse(is_valid_company_candidate("IndiaMART"))
+        self.assertFalse(is_valid_company_candidate("TradeWheel"))
+        self.assertTrue(is_job_board_or_directory_url(
+            "https://www.yusen-logistics.com/in_en/manager-operations-ecommerce-experience-1",
+            "Yusen Logistics | Manager Operations - Ecommerce experience!",
+        ))
+        self.assertIsNotNone(is_non_target_vendor_or_intermediary(
+            "EICTA",
+            "https://www.eicta.iitk.ac.in/knowledge-hub/supply-chain",
+            "IIT Kanpur EICTA online supply chain training academy",
+            prof,
+        ))
+        self.assertIsNotNone(is_non_target_vendor_or_intermediary(
+            "UKEssays.com",
+            "https://www.ukessays.com/essays/marketing/pantaloon-retail.php",
+            "UKEssays marketing essay coursework India retail",
+            prof,
+        ))
+        self.assertIsNotNone(is_non_target_vendor_or_intermediary(
+            "Yusen Logistics",
+            "https://www.yusen-logistics.com/in_en/manager-operations-ecommerce-experience-1",
+            "Yusen Logistics freight shipping cargo supply chain Manager Operations",
+            prof,
+        ))
+        self.assertIsNotNone(is_non_target_vendor_or_intermediary(
+            "Patel Integrated Logistics",
+            "https://www.patel-india.com",
+            "Patel Integrated Logistics express parcel transport carrier",
+            prof,
+        ))
+        self.assertIsNotNone(is_non_target_vendor_or_intermediary(
+            "Specialized Transportation Inc",
+            "https://www.stidelivers.com",
+            "Specialized Transportation logistics trucking carrier",
+            prof,
+        ))
+
+        # Slow local-only Ollama in Stage 1 must NOT starve Stage 2 fetching of Gaurik Group & genuine SMB retailer
+        class _SlowLocalOllama:
+            nvidia_api_key = ""
+            gemini_api_key = ""
+            provider = "ollama"
+
+            def is_connected(self):
+                return True
+
+            def is_nvidia_available(self):
+                return False
+
+            def is_gemini_available(self):
+                return False
+
+            def is_freellmapi_available(self):
+                return False
+
+            def generate_json(self, *args, **kwargs):
+                time.sleep(3.5)
+                return None
+
+        engine = CompanyDiscoveryEngine(ollama=_SlowLocalOllama())
+        prefer_flags = []
+
+        def smb_wave_search(q, max_results=5, prefer_official_sources=False, **kwargs):
+            prefer_flags.append(bool(prefer_official_sources))
+            ql = q.lower()
+            if "gaurik" in ql:
+                return {
+                    "status": "SUCCESS",
+                    "results": [{"title": "Gaurik Group Official", "url": "https://gaurikgroup.com/about-us/", "snippet": f"Published {today}. Gaurik Group retail footwear stores in India."}],
+                    "backend": "yahoo",
+                }
+            if "deccan" in ql or "kaveri" in ql:
+                return {
+                    "status": "SUCCESS",
+                    "results": [{"title": "Kaveri Mart India Official", "url": "https://kaverimart.in/about", "snippet": f"Published {today}. Kaveri Mart India operates 22 retail stores (180 employees)."}],
+                    "backend": "yahoo",
+                }
+            return {
+                "status": "SUCCESS",
+                "results": [
+                    {
+                        "title": "Kaveri Mart India - About Official Store Operations",
+                        "url": "https://kaverimart.in/about",
+                        "snippet": f"Published {today}. Kaveri Mart India (180 employees) operates 22 retail stores and warehouses across India fixing stockouts and demand forecasting.",
+                    },
+                    {
+                        "title": "Gaurik Group - Retail Footwear Stores India",
+                        "url": "https://gaurikgroup.com/about-us/",
+                        "snippet": f"Published {today}. Gaurik Group operates retail stores and footwear showrooms across India.",
+                    },
+                    {
+                        "title": "EICTA Knowledge Hub",
+                        "url": "https://www.eicta.iitk.ac.in/knowledge-hub/supply-chain/scope",
+                        "snippet": "IIT Kanpur academic supply chain portal.",
+                    },
+                    {
+                        "title": "Yusen Logistics | Manager Operations - Ecommerce experience!",
+                        "url": "https://www.yusen-logistics.com/in_en/manager-operations-ecommerce-experience-1",
+                        "snippet": "Global freight logistics career opening.",
+                    },
+                ],
+                "backend": "auto",
+            }
+
+        def smb_fetch(url):
+            if "kaverimart.in" in url:
+                return {
+                    "fetch_status": "SUCCESS",
+                    "url": url,
+                    "text": (
+                        f"Published: {today}. Kaveri Mart India employs 180 employees across 22 retail stores and "
+                        "warehouses in Pune, India, tackling frequent stockouts and delayed replenishment.\n"
+                        "Meera Joshi - Head of Supply Chain"
+                    ),
+                    "raw_html": (
+                        "<html><body><h1>Kaveri Mart India Pvt Ltd</h1>"
+                        f"<p>Published: {today}. Kaveri Mart India employs 180 employees across 22 retail stores and "
+                        "warehouses in Pune, India, tackling frequent stockouts and delayed replenishment.</p>"
+                        "<div><h3>Meera Joshi</h3><p>Head of Supply Chain</p></div></body></html>"
+                    ),
+                    "org_name": "Kaveri Mart India",
+                    "legal_name": "Kaveri Mart India Pvt Ltd",
+                    "schema_types": ["Organization"],
+                    "published_date": today,
+                }
+            if "gaurikgroup.com" in url:
+                return {
+                    "fetch_status": "SUCCESS",
+                    "url": url,
+                    "text": f"Published: {today}. Gaurik Fashions Limited operates retail footwear showrooms and stores across India.",
+                    "org_name": "Gaurik Group",
+                    "schema_types": ["Organization"],
+                    "published_date": today,
+                }
+            return {"fetch_status": "FAILED", "url": url, "text": ""}
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=smb_wave_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=smb_fetch):
+            t0 = time.monotonic()
+            matches = engine.auto_match_companies_for_product(
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                category="all",
+                max_wall_seconds=12.0,
+            )
+            elapsed = time.monotonic() - t0
+
+        self.assertLess(elapsed, 3.0, "Slow local Ollama should be bypassed in Stage 1 so Stage 2 fetch runs fast")
+        self.assertIn(True, prefer_flags[:2], f"First wave queries must prioritize official sources, got {prefer_flags}")
+        by_co = {m["company"]: m for m in matches}
+        self.assertNotIn("EICTA", by_co)
+        self.assertNotIn("Yusen Logistics", by_co)
+        kaveri_m = next((m for m in matches if "Kaveri Mart India" in m["company"]), None)
+        self.assertIsNotNone(kaveri_m)
+        self.assertIn("Gaurik Group", by_co)
+        self.assertEqual(kaveri_m["qualification_status"], "QUALIFIED")
+        self.assertGreaterEqual(kaveri_m["source_provenance"]["fetched_company_webpages"], 1)
+        self.assertEqual(by_co["Gaurik Group"]["qualification_status"], "MANUAL_REVIEW")
+        self.assertGreaterEqual(by_co["Gaurik Group"]["source_provenance"]["fetched_company_webpages"], 1)
+
+    def test_stage2_fetch_reserve_prevents_search_timeout_starvation_and_clearbit_blocks_noise(self):
+        import time
+        from sales_agent.search.duckduckgo import DuckDuckGoSearchTool
+        from sales_agent.search.discovery import CompanyDiscoveryEngine, SafeWebFetcher
+        from sales_agent.search.product_intelligence import (
+            is_aggregator_domain,
+            is_market_report_or_directory_page,
+        )
+
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        tool = DuckDuckGoSearchTool()
+
+        class _JsonResp:
+            def __init__(self, status_code, payload):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        def fake_cb_get(url, params=None, **kwargs):
+            if "autocomplete.clearbit.com" in url:
+                q = (params or {}).get("query", "")
+                if q in ("Emiza India", "Emiza"):
+                    return _JsonResp(200, [
+                        {"name": "Emiza Inc", "domain": "emizainc.com"},
+                        {"name": "Emizart", "domain": "emizart.com"},
+                        {"name": "Emizaara", "domain": "emizaara.com"},
+                    ])
+                return _JsonResp(200, [{"name": "India Retail Biz", "domain": "indiaretailbiz.com"}])
+            return _JsonResp(200, {"query": {"search": []}})
+
+        with patch("sales_agent.search.duckduckgo.requests.get", side_effect=fake_cb_get):
+            generic_res, _ = tool._search_company_reference_lookup(
+                "India Retail company official website products retail stores inventory stock", 5
+            )
+            emiza_res, _ = tool._search_company_reference_lookup(
+                "Emiza India company overview official website", 5
+            )
+        self.assertEqual(generic_res, [])
+        self.assertEqual([r["url"] for r in emiza_res], ["https://emizainc.com"])
+
+        self.assertTrue(is_market_report_or_directory_page("https://retail.economictimes.indiatimes.com/tag/expansion", "Expansion"))
+        self.assertTrue(is_market_report_or_directory_page("https://economictimes.indiatimes.com/topic/retail-brand-expansion", "Retail Expansion"))
+        self.assertTrue(is_aggregator_domain("indiaretailing.com"))
+        self.assertTrue(is_aggregator_domain("retail4growth.com"))
+
+        engine = CompanyDiscoveryEngine()
+        seen_search_deadlines = []
+
+        def slow_q1_search(query, max_results=5, deadline=None, prefer_official_sources=False):
+            seen_search_deadlines.append((len(seen_search_deadlines), round((deadline - time.monotonic()) if deadline else -1, 2)))
+            if len(seen_search_deadlines) >= 2 and deadline is not None:
+                while time.monotonic() < deadline:
+                    time.sleep(0.05)
+                return {
+                    "status": "FAILED",
+                    "results": [
+                        {
+                            "title": "Kaveri Mart | Official Website",
+                            "url": "https://kaverimart.in",
+                            "snippet": f"Published: {today}. Kaveri Mart operates retail stores across India.",
+                        }
+                    ],
+                    "backend": "auto",
+                    "timed_out": True,
+                    "error": "Timeout on Query 1",
+                    "provider_diagnostics": [],
+                }
+            return {
+                "status": "SUCCESS",
+                "results": [
+                    {
+                        "title": "Kaveri Mart expands Pune retail stores",
+                        "url": "https://kaverimart.in/about",
+                        "snippet": f"Published: {today}. Kaveri Mart operates retail stores across India.",
+                    }
+                ] if len(seen_search_deadlines) == 1 else [],
+                "backend": "auto",
+                "timed_out": False,
+                "provider_diagnostics": [],
+            }
+
+        def fast_fetch(url):
+            return {
+                "fetch_status": "SUCCESS",
+                "url": url,
+                "text": f"Published: {today}. Kaveri Mart India Pvt Ltd operates 18 retail stores in Pune, India with 120 employees.",
+                "raw_html": "<html><body><h1>Kaveri Mart India Pvt Ltd</h1></body></html>",
+                "org_name": "Kaveri Mart",
+                "legal_name": "Kaveri Mart India Pvt Ltd",
+                "schema_types": ["Organization"],
+                "published_date": today,
+            }
+
+        with patch.object(engine.search_tool, "search_with_status", side_effect=slow_q1_search), \
+             patch.object(SafeWebFetcher, "fetch_page", side_effect=fast_fetch):
+            disc = engine.discover(
+                "Kaveri Mart",
+                my_product_settings=self.STOCKPILOT_SETTINGS,
+                mode="live",
+                deep_search=False,
+                allow_reference_fallback=False,
+                use_llm=False,
+                time_budget_seconds=2.5,
+            )
+
+        self.assertGreaterEqual(disc["source_provenance"]["fetched_webpages"], 1)
+        self.assertGreaterEqual(disc["source_provenance"]["fetched_company_webpages"], 1)
+        self.assertEqual(disc["domain"], "kaverimart.in")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

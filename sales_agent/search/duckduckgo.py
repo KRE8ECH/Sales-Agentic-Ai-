@@ -2,9 +2,11 @@ import base64
 import html as html_lib
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -55,8 +57,9 @@ _EMPTY_PAGE_MARKERS = (
     "result--no-results",
 )
 
-# Cache format: key -> (created_monotonic_ts, status, results, error, backend)
-_QUERY_CACHE: Dict[str, Tuple[float, str, List[Dict[str, str]], Optional[str], Optional[str]]] = {}
+# Cache format: key -> (created_monotonic_ts, status, results, error, backend, provider_diagnostics)
+_QUERY_CACHE: Dict[str, Tuple[float, str, List[Dict[str, str]], Optional[str], Optional[str], List[Dict[str, Any]]]] = {}
+_QUERY_CACHE_LOCK = threading.RLock()
 _MAX_CACHE_SIZE = 128
 _MAX_SEARCH_HTML_BYTES = 1_500_000
 
@@ -66,7 +69,7 @@ def _http_hard_deadline(timeout: Tuple[float, float]) -> float:
     try:
         connect_timeout, read_timeout = timeout
     except (TypeError, ValueError):
-        connect_timeout, read_timeout = 3.5, 6.0
+        connect_timeout, read_timeout = 2.0, 4.0
     return max(float(connect_timeout), float(read_timeout)) + 1.0
 
 
@@ -76,11 +79,7 @@ def _bounded_provider_get(
     provider: str,
     **kwargs: Any,
 ) -> BoundedCallResult:
-    """Run one provider GET with a caller-side wall-clock deadline.
-
-    The request still runs through this module's ``requests.get`` so existing
-    provider tests and transport configuration remain effective.
-    """
+    """Run one provider GET with a caller-side wall-clock deadline."""
     return run_bounded(
         lambda: requests.get(url, timeout=timeout, **kwargs),
         _http_hard_deadline(timeout),
@@ -98,8 +97,74 @@ def _provider_error(provider: str, outcome: BoundedCallResult) -> str:
         f"elapsed={outcome.elapsed_seconds:.2f}s: {reason}"
     )
 
+_EXCLUDED_QA_FORUM_HOSTS = (
+    "zhihu.com", "zhidao.baidu.com", "tieba.baidu.com", "baidu.com",
+    "quora.com", "stackexchange.com", "stackoverflow.com", "superuser.com",
+    "serverfault.com", "askubuntu.com", "reddit.com", "answers.com",
+    "chegg.com", "coursehero.com", "experts-exchange.com", "brainly.",
+)
+
+_NEWS_AND_AGGREGATOR_HOSTS = (
+    "news.google.com", "bing.com", "economictimes.indiatimes.com", "livemint.com",
+    "business-standard.com", "timesofindia.indiatimes.com", "moneycontrol.com",
+    "reuters.com", "bloomberg.com", "forbes.com", "cnbc.com", "businesstoday.in",
+    "financialexpress.com", "thehindubusinessline.com", "prnewswire.com",
+    "globenewswire.com", "businesswire.com", "einpresswire.com",
+    "wikipedia.org", "reddit.com", "youtube.com", "linkedin.com", "facebook.com",
+    "instagram.com", "twitter.com", "x.com", "ambitionbox.com", "glassdoor.",
+    "naukri.com", "indeed.com", "justdial.com", "indiamart.com", "tradeindia.com",
+    "zaubacorp.com", "tofler.in", "tracxn.com", "crunchbase.com", "zoominfo.com",
+    "statista.com", "mordorintelligence.com", "marketsandmarkets.com",
+    "grandviewresearch.com", "ibef.org",
+    "merriam-webster.com", "dictionary.com", "cambridge.org", "collinsdictionary.com",
+    "britannica.com", "wiktionary.org", "thesaurus.com", "ondc.org", "coursera.org",
+    "udemy.com", "geeksforgeeks.org", "byjus.com", "vedantu.com", "slideshare.net",
+    "siliconindia.com", "yourstory.com", "inc42.com", "entrackr.com", "vccircle.com",
+    "moneycontrol.com", "zeebiz.com", "cnbctv18.com", "indianretailer.com",
+    "indiaretailing.com", "retail4growth.com", "franchiseindia.com",
+    "franchiseindia.in",
+) + _EXCLUDED_QA_FORUM_HOSTS
+
+
+def _is_excluded_qa_or_forum_url(url: str) -> bool:
+    """Return True if URL belongs to a Q&A forum, study site, or foreign portal never representing a B2B company."""
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return False
+    return any(
+        host == h or host.endswith("." + h) or (h.endswith(".") and (host.startswith(h) or f".{h}" in host))
+        for h in _EXCLUDED_QA_FORUM_HOSTS
+    )
+
+
+def _is_news_or_aggregator_host(url: str) -> bool:
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    if not host:
+        return True
+    return any(tok in host for tok in _NEWS_AND_AGGREGATOR_HOSTS)
+
+
+def _prioritize_official_urls(results: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    """Place likely official corporate & direct business pages ahead of news aggregators."""
+    if not results or len(results) <= 1:
+        return list(results or [])
+    direct: List[Dict[str, str]] = []
+    agg_or_news: List[Dict[str, str]] = []
+    for item in results:
+        if _is_news_or_aggregator_host(item.get("url", "")):
+            agg_or_news.append(item)
+        else:
+            direct.append(item)
+    return direct + agg_or_news
+
+
+def _has_non_aggregator_result(results: List[Dict[str, str]]) -> bool:
+    return any(not _is_news_or_aggregator_host(r.get("url", "")) for r in (results or []))
+
 _DDGS_WORKER_SCRIPT = """
-import sys, json, warnings
+import os, sys, json, warnings
 warnings.simplefilter('ignore')
 try:
     payload = json.loads(sys.argv[1])
@@ -107,12 +172,11 @@ try:
     backend_opt = payload['backend']
     limit = int(payload['limit'])
     timeout = float(payload.get('timeout', 5.0))
-    try:
-        from ddgs import DDGS
-    except ImportError:
-        from duckduckgo_search import DDGS
+    from ddgs import DDGS
 
-    with DDGS(timeout=timeout) as ddgs:
+    ca_bundle = os.getenv('REQUESTS_CA_BUNDLE') or os.getenv('SSL_CERT_FILE')
+    verify_opt = ca_bundle if (ca_bundle and os.path.isfile(ca_bundle)) else True
+    with DDGS(timeout=timeout, verify=verify_opt) as ddgs:
         raw = list(ddgs.text(query, backend=backend_opt, max_results=limit))
         items = []
         for item in raw:
@@ -123,7 +187,8 @@ try:
             })
         print(json.dumps(items))
 except Exception as e:
-    sys.stderr.write(str(e))
+    err_txt = str(e).strip()
+    sys.stderr.write(f"{type(e).__name__}: {err_txt}" if err_txt else type(e).__name__)
     sys.exit(1)
 """
 
@@ -474,16 +539,19 @@ class _DDGHtmlParser(HTMLParser):
 
 
 def _dedupe_and_clean_results(raw_items: List[Dict[str, Any]], limit: int) -> List[Dict[str, str]]:
-    """Normalize URLs, clean fields, drop malformed items, and deduplicate by URL."""
+    """Normalize URLs, drop Q&A/forum noise, clean fields, and deduplicate by URL."""
     clean_results: List[Dict[str, str]] = []
     seen_urls = set()
     for r in raw_items:
         if not isinstance(r, dict):
             continue
         title = _clean_text(r.get("title", ""))
-        url = normalize_search_url(r.get("url", ""))
+        raw_url = str(r.get("url", "") or "").strip()
+        url = normalize_search_url(raw_url)
         snippet = _clean_text(r.get("snippet", ""))
         if not title or not url:
+            continue
+        if _is_excluded_qa_or_forum_url(url) or _is_excluded_qa_or_forum_url(raw_url):
             continue
         if url in seen_urls:
             continue
@@ -496,6 +564,24 @@ def _dedupe_and_clean_results(raw_items: List[Dict[str, Any]], limit: int) -> Li
         if len(clean_results) >= limit:
             break
     return clean_results
+
+
+def _rss_locale_for_query(query: str) -> Tuple[str, str, str, str]:
+    """Return (hl, gl, ceid, bing_params) localized to an explicit country keyword when present."""
+    q_low = f" {(query or '').lower()} "
+    if " india " in q_low or " indian " in q_low:
+        return ("en-IN", "IN", "IN:en", "&mkt=en-IN&cc=IN")
+    if " united kingdom " in q_low or " uk " in q_low:
+        return ("en-GB", "GB", "GB:en", "&mkt=en-GB&cc=GB")
+    if " germany " in q_low:
+        return ("en-DE", "DE", "DE:en", "&mkt=en-DE&cc=DE")
+    if " canada " in q_low:
+        return ("en-CA", "CA", "CA:en", "&mkt=en-CA&cc=CA")
+    if " australia " in q_low:
+        return ("en-AU", "AU", "AU:en", "&mkt=en-AU&cc=AU")
+    if " singapore " in q_low:
+        return ("en-SG", "SG", "SG:en", "&mkt=en-SG&cc=SG")
+    return ("en-US", "US", "US:en", "")
 
 
 def _read_limited_text(resp: requests.Response, max_bytes: int = _MAX_SEARCH_HTML_BYTES) -> str:
@@ -532,37 +618,167 @@ class DuckDuckGoSearchTool:
         read_timeout: Optional[float] = None,
         cache_ttl_seconds: Optional[int] = None,
     ) -> None:
+        self._state_lock = threading.RLock()
+        self._tls = threading.local()
         self.max_results = max_results or config.max_search_results
-        self.connect_timeout = connect_timeout or config.search_connect_timeout
-        self.read_timeout = read_timeout or config.search_read_timeout
+        self._connect_timeout = float(connect_timeout or config.search_connect_timeout)
+        self._read_timeout = float(read_timeout or config.search_read_timeout)
         self.cache_ttl_seconds = (
             cache_ttl_seconds
             if cache_ttl_seconds is not None
             else config.search_cache_ttl_seconds
         )
+        self._ddg_cooldown_until: float = 0.0
+        self._bing_cooldown_until: float = 0.0
+        self._bing_decoy_streak: int = 0
+        self._bing_rss_cooldown_until: float = 0.0
+        self._ddgs_tls_cooldown_until: float = 0.0
+        self._shared_active_deadline: Optional[float] = None
+        self._shared_current_call_deadline: Optional[float] = None
+        self._shared_rss_provider_diagnostics: List[Dict[str, Any]] = []
+        self.last_search_diagnostics: Dict[str, Any] = {}
+
+    @property
+    def connect_timeout(self) -> float:
+        return float(getattr(self._tls, "connect_timeout", self._connect_timeout))
+
+    @connect_timeout.setter
+    def connect_timeout(self, value: float) -> None:
+        if getattr(self._tls, "in_search_call", False):
+            self._tls.connect_timeout = float(value)
+        else:
+            self._connect_timeout = float(value)
+
+    @property
+    def read_timeout(self) -> float:
+        return float(getattr(self._tls, "read_timeout", self._read_timeout))
+
+    @read_timeout.setter
+    def read_timeout(self, value: float) -> None:
+        if getattr(self._tls, "in_search_call", False):
+            self._tls.read_timeout = float(value)
+        else:
+            self._read_timeout = float(value)
+
+    @property
+    def _active_deadline(self) -> Optional[float]:
+        return getattr(self._tls, "active_deadline", self._shared_active_deadline)
+
+    @_active_deadline.setter
+    def _active_deadline(self, value: Optional[float]) -> None:
+        if getattr(self._tls, "in_search_call", False):
+            self._tls.active_deadline = value
+        else:
+            self._shared_active_deadline = value
+
+    @property
+    def _current_call_deadline(self) -> Optional[float]:
+        return getattr(self._tls, "current_call_deadline", self._shared_current_call_deadline)
+
+    @_current_call_deadline.setter
+    def _current_call_deadline(self, value: Optional[float]) -> None:
+        if getattr(self._tls, "in_search_call", False):
+            self._tls.current_call_deadline = value
+        else:
+            self._shared_current_call_deadline = value
+
+    @property
+    def _last_rss_provider_diagnostics(self) -> List[Dict[str, Any]]:
+        return getattr(self._tls, "rss_diags", self._shared_rss_provider_diagnostics)
+
+    @_last_rss_provider_diagnostics.setter
+    def _last_rss_provider_diagnostics(self, value: List[Dict[str, Any]]) -> None:
+        if getattr(self._tls, "in_search_call", False):
+            self._tls.rss_diags = list(value or [])
+        else:
+            self._shared_rss_provider_diagnostics = list(value or [])
 
     @staticmethod
     def clear_cache() -> None:
-        _QUERY_CACHE.clear()
+        with _QUERY_CACHE_LOCK:
+            _QUERY_CACHE.clear()
 
-    def _cache_get(self, query: str, limit: int, mode: str = "auto") -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _is_timeout_error(err_msg: Optional[str]) -> bool:
+        low = (err_msg or "").lower()
+        return any(
+            tok in low
+            for tok in ("timed out", "timeout", "operation timed out", "readtimeout", "connecttimeout")
+        )
+
+    @staticmethod
+    def _remaining_budget(deadline: Optional[float]) -> Optional[float]:
+        if deadline is None:
+            return None
+        return deadline - time.monotonic()
+
+    def _clamped_timeouts(
+        self,
+        deadline: Optional[float],
+        max_read: Optional[float] = None,
+        fraction: float = 1.0,
+    ) -> Tuple[float, float, Optional[float]]:
+        """Compute (connect_timeout, read_timeout, remaining_seconds) bounded strictly by deadline."""
+        target_read = min(self.read_timeout, max_read) if max_read is not None else self.read_timeout
+        if deadline is None:
+            return float(self.connect_timeout), float(target_read), None
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return 0.0, 0.0, 0.0
+        step_budget = max(0.15, min(rem, rem * fraction))
+        c_to = max(0.1, min(float(self.connect_timeout), step_budget * 0.45))
+        r_to = max(0.1, min(float(target_read), max(0.1, step_budget - c_to)))
+        return c_to, r_to, rem
+
+    @staticmethod
+    def _make_provider_diag(
+        provider: str,
+        status: str,
+        elapsed_seconds: float,
+        results_count: int = 0,
+        timed_out: bool = False,
+        error: Optional[str] = None,
+        query: str = "",
+    ) -> Dict[str, Any]:
+        return {
+            "provider": provider,
+            "query": query,
+            "status": status,
+            "timed_out": bool(timed_out),
+            "results_count": int(results_count or 0),
+            "elapsed_seconds": round(max(0.0, float(elapsed_seconds)), 3),
+            "error": sanitize_log_text(error) if error else None,
+        }
+
+    def _cache_get(
+        self,
+        query: str,
+        limit: int,
+        prefer_official_sources: bool = False,
+        mode: str = "auto",
+    ) -> Optional[Dict[str, Any]]:
         if self.cache_ttl_seconds <= 0:
             return None
-        q_key = f"{query.strip().lower()}::{limit}::{mode}"
-        entry = _QUERY_CACHE.get(q_key)
-        if not entry:
-            return None
-        created_ts, status, results, err, backend = entry
-        if (time.monotonic() - created_ts) > self.cache_ttl_seconds:
-            _QUERY_CACHE.pop(q_key, None)
-            return None
-        return {
-            "status": status,
-            "results": [dict(r) for r in results],
-            "error": err,
-            "backend": backend,
-            "cached": True,
-        }
+        mode_tag = "official" if prefer_official_sources else "std"
+        q_key = f"{query.strip().lower()}::{limit}::{mode}::{mode_tag}"
+        with _QUERY_CACHE_LOCK:
+            entry = _QUERY_CACHE.get(q_key)
+            if not entry:
+                return None
+            created_ts, status, results, err, backend, cached_diag = entry
+            if (time.monotonic() - created_ts) > self.cache_ttl_seconds:
+                _QUERY_CACHE.pop(q_key, None)
+                return None
+            return {
+                "status": status,
+                "results": [dict(r) for r in results],
+                "error": err,
+                "backend": backend,
+                "cached": True,
+                "elapsed_seconds": 0.0,
+                "timed_out": False,
+                "provider_diagnostics": [dict(d) for d in cached_diag],
+            }
 
     def _cache_set(
         self,
@@ -572,15 +788,27 @@ class DuckDuckGoSearchTool:
         results: List[Dict[str, str]],
         error: Optional[str],
         backend: Optional[str],
+        provider_diagnostics: Optional[List[Dict[str, Any]]] = None,
+        prefer_official_sources: bool = False,
         mode: str = "auto",
     ) -> None:
         if self.cache_ttl_seconds <= 0 or status == "FAILED":
             return
-        q_key = f"{query.strip().lower()}::{limit}::{mode}"
-        if len(_QUERY_CACHE) >= _MAX_CACHE_SIZE:
-            oldest_key = min(_QUERY_CACHE.keys(), key=lambda k: _QUERY_CACHE[k][0])
-            _QUERY_CACHE.pop(oldest_key, None)
-        _QUERY_CACHE[q_key] = (time.monotonic(), status, [dict(r) for r in results], error, backend)
+        mode_tag = "official" if prefer_official_sources else "std"
+        q_key = f"{query.strip().lower()}::{limit}::{mode}::{mode_tag}"
+        diag_copy = [dict(d) for d in (provider_diagnostics or [])]
+        with _QUERY_CACHE_LOCK:
+            if len(_QUERY_CACHE) >= _MAX_CACHE_SIZE:
+                oldest_key = min(_QUERY_CACHE.keys(), key=lambda k: _QUERY_CACHE[k][0])
+                _QUERY_CACHE.pop(oldest_key, None)
+            _QUERY_CACHE[q_key] = (
+                time.monotonic(),
+                status,
+                [dict(r) for r in results],
+                error,
+                backend,
+                diag_copy,
+            )
 
     @staticmethod
     def _is_bot_challenge(status_code: int, html_body: str) -> bool:
@@ -621,25 +849,29 @@ class DuckDuckGoSearchTool:
         ]
         last_error: Optional[str] = None
         saw_clean_empty = False
+        deadline = getattr(self, "_current_call_deadline", None)
 
-        for url in endpoints:
+        for idx, url in enumerate(endpoints):
+            rem = self._remaining_budget(deadline)
+            if rem is not None and rem <= 0.05:
+                last_error = last_error or "Timeout querying DuckDuckGo: discovery deadline exceeded"
+                break
+            frac = 0.55 if (idx == 0 and rem is not None and rem > 0.6) else 1.0
+            c_to, r_to, _ = self._clamped_timeouts(deadline, max_read=self.read_timeout, fraction=frac)
             resp = None
             try:
                 outcome = _bounded_provider_get(
                     url,
-                    (self.connect_timeout, self.read_timeout),
+                    (c_to, r_to),
                     "duckduckgo_html",
                     headers=headers,
                     allow_redirects=True,
                     stream=True,
                 )
-                if outcome.timed_out:
-                    # A wall-clock deadline is not retried; the next mirror would only
-                    # repeat the same stalled transport.
+                if outcome.timed_out or outcome.error is not None:
                     last_error = _provider_error("duckduckgo_html", outcome)
-                    break
-                if outcome.error is not None:
-                    last_error = _provider_error("duckduckgo_html", outcome)
+                    if outcome.timed_out:
+                        break
                     continue
                 resp = outcome.value
                 body = _read_limited_text(resp, _MAX_SEARCH_HTML_BYTES)
@@ -686,6 +918,10 @@ class DuckDuckGoSearchTool:
         Pure-Python Bing HTML fallback using requests (respects REQUESTS_CA_BUNDLE / proxies
         cleanly when DuckDuckGo returns HTTP 202 challenges or ddgs rustls fails CA verification).
         """
+        deadline = getattr(self, "_current_call_deadline", None)
+        c_to, r_to, rem = self._clamped_timeouts(deadline)
+        if rem is not None and rem <= 0.05:
+            return [], "Timeout querying Bing search: discovery deadline exceeded"
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -699,7 +935,7 @@ class DuckDuckGoSearchTool:
         try:
             outcome = _bounded_provider_get(
                 url,
-                (self.connect_timeout, self.read_timeout),
+                (c_to, r_to),
                 "bing_html",
                 headers=headers,
                 allow_redirects=True,
@@ -740,21 +976,39 @@ class DuckDuckGoSearchTool:
         self,
         query: str,
         limit: int,
-        backend_opt: str = "lite",
+        backend_opt: str = "auto",
     ) -> Tuple[List[Dict[str, str]], Optional[str]]:
         """Run DDGS in an isolated worker to prevent rust/system-configuration crashes on macOS."""
+        deadline = getattr(self, "_current_call_deadline", None)
+        rem = self._remaining_budget(deadline)
+        if rem is not None and rem <= 0.25:
+            return [], "Timeout querying DDGS: discovery deadline exceeded"
+        if rem is not None:
+            headroom = min(0.15, rem * 0.25)
+            usable = max(0.2, rem - headroom)
+            ddgs_timeout = max(0.25, min(min(3.5, max(2.2, self.read_timeout)), usable * 0.78))
+            proc_timeout = max(0.3, min(float(self.connect_timeout) + min(3.8, float(self.read_timeout)), usable))
+        else:
+            ddgs_timeout = max(3.0, self.read_timeout)
+            proc_timeout = max(5.0, float(self.connect_timeout) + float(self.read_timeout))
+
+        # DDGS returns off-topic Q&A/forum pages when fed -exclusion operators or uppercase boolean OR
+        ddgs_q = re.sub(r'(?:^|\s)-"[^"]+"|(?:^|\s)-\S+', " ", query or "")
+        ddgs_q = re.sub(r"\b(?:OR|AND)\b", " ", ddgs_q)
+        ddgs_q = " ".join(ddgs_q.split()).strip() or (query or "").strip()
+
         worker_payload = json.dumps({
-            "query": query,
+            "query": ddgs_q,
             "backend": backend_opt,
             "limit": limit,
-            "timeout": max(3.0, self.read_timeout),
+            "timeout": ddgs_timeout,
         })
         try:
             proc = subprocess.run(
                 [sys.executable, "-c", _DDGS_WORKER_SCRIPT, worker_payload],
                 capture_output=True,
                 text=True,
-                timeout=max(5.0, self.connect_timeout + self.read_timeout),
+                timeout=proc_timeout,
             )
             if proc.returncode == 0:
                 stdout = proc.stdout.strip()
@@ -769,10 +1023,10 @@ class DuckDuckGoSearchTool:
                 return [], None
             err = err_raw or f"DDGS subprocess exited with code {proc.returncode}"
             return [], err
-        except subprocess.TimeoutExpired as e:
-            msg = sanitize_log_text(str(e))
+        except subprocess.TimeoutExpired:
+            msg = f"Search backend ({backend_opt}) timed out after {round(proc_timeout, 2)}s"
             logger.debug("Isolated DDGS search timed out: %s", msg)
-            return [], f"Search backend timed out: {msg}"
+            return [], msg
         except Exception as e:
             msg = sanitize_log_text(str(e))
             logger.debug("Isolated DDGS search execution error: %s", msg)
@@ -780,7 +1034,7 @@ class DuckDuckGoSearchTool:
 
     @staticmethod
     def _is_hard_transport_failure(err_msg: Optional[str]) -> bool:
-        """Detect TLS, DNS, or local socket/network transport errors that won't recover across mirror backends."""
+        """Detect host-wide TLS/DNS/offline transport failures that affect all search mirrors."""
         low = (err_msg or "").lower()
         return any(
             tok in low
@@ -790,9 +1044,6 @@ class DuckDuckGoSearchTool:
                 "failed to resolve",
                 "nodename nor servname",
                 "network is unreachable",
-                "connection refused",
-                "connectionerror",
-                "client error (connect)",
             )
         )
 
@@ -841,7 +1092,12 @@ class DuckDuckGoSearchTool:
         clean_q = self._simplify_news_query(query) or (query or "").strip()
         if not clean_q:
             return [], None
-        url = f"https://www.bing.com/news/search?q={urllib.parse.quote_plus(clean_q)}&format=rss"
+        deadline = getattr(self, "_current_call_deadline", None)
+        c_to, r_to, rem = self._clamped_timeouts(deadline, max_read=6.0)
+        if rem is not None and rem <= 0.05:
+            return [], "Timeout querying Bing News RSS: discovery deadline exceeded"
+        _, _, _, bing_locale = _rss_locale_for_query(clean_q)
+        url = f"https://www.bing.com/news/search?q={urllib.parse.quote_plus(clean_q)}&format=rss{bing_locale}"
         headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -854,7 +1110,7 @@ class DuckDuckGoSearchTool:
         try:
             outcome = _bounded_provider_get(
                 url,
-                (self.connect_timeout, min(6.0, self.read_timeout)),
+                (c_to, r_to),
                 "bing_news_rss",
                 headers=headers,
                 allow_redirects=True,
@@ -901,9 +1157,14 @@ class DuckDuckGoSearchTool:
         clean_q = (query or "").strip()
         if not clean_q:
             return [], None
+        deadline = getattr(self, "_current_call_deadline", None)
+        c_to, r_to, rem = self._clamped_timeouts(deadline, max_read=6.0)
+        if rem is not None and rem <= 0.05:
+            return [], "Timeout querying Google News RSS: discovery deadline exceeded"
+        hl, gl, ceid, _ = _rss_locale_for_query(clean_q)
         url = (
             f"https://news.google.com/rss/search?q={urllib.parse.quote_plus(clean_q)}"
-            "&hl=en-US&gl=US&ceid=US:en"
+            f"&hl={hl}&gl={gl}&ceid={ceid}"
         )
         headers = {
             "User-Agent": (
@@ -917,7 +1178,7 @@ class DuckDuckGoSearchTool:
         try:
             outcome = _bounded_provider_get(
                 url,
-                (self.connect_timeout, min(6.0, self.read_timeout)),
+                (c_to, r_to),
                 "google_news_rss",
                 headers=headers,
                 allow_redirects=True,
@@ -985,8 +1246,23 @@ class DuckDuckGoSearchTool:
 
         results: List[Dict[str, str]] = []
         last_err: Optional[str] = None
-        noise_words = {"media", "news", "magazine", "blog", "blogs", "directory", "reviews", "reselling", "wala", "online"}
+        noise_words = {"media", "news", "magazine", "blog", "blogs", "directory", "reviews", "reselling", "wala", "online", "biz"}
+        generic_query_words = {
+            "india", "indian", "usa", "us", "uk", "uae", "singapore", "europe", "apac", "emea", "global",
+            "retail", "retailer", "retailers", "wholesale", "wholesaler", "wholesalers", "distribution",
+            "distributor", "distributors", "ecommerce", "commerce", "fmcg", "logistics", "supply", "chain",
+            "inventory", "stock", "warehouse", "warehouses", "store", "stores", "consumer", "goods",
+            "software", "saas", "tech", "technology", "fintech", "healthcare", "finance", "banking",
+            "manufacturing", "enterprise", "smb", "smbs", "b2b", "b2c", "startup", "startups", "company",
+            "companies", "corporate", "business", "group", "industry", "market", "sector", "services",
+            "solutions", "platform", "products", "official", "website", "overview",
+        }
+        raw_comp_words = [w for w in re.findall(r"[a-z0-9]+", raw_comp.lower()) if len(w) >= 2]
+        if not raw_comp_words or all(w in generic_query_words for w in raw_comp_words):
+            return [], None
 
+        geo_q_low = f" {raw_comp.lower()} "
+        wants_india = " india " in geo_q_low or " indian " in geo_q_low
         # 1. Clearbit public company autocomplete
         for comp in search_variants:
             comp_tokens = [
@@ -1005,16 +1281,16 @@ class DuckDuckGoSearchTool:
                     "clearbit_autocomplete",
                     params={"query": comp},
                 )
-                if cb_outcome.timed_out:
+                if cb_outcome.timed_out or cb_outcome.error is not None:
                     last_err = _provider_error("clearbit_autocomplete", cb_outcome)
-                    break
-                if cb_outcome.error is not None:
-                    last_err = _provider_error("clearbit_autocomplete", cb_outcome)
+                    if cb_outcome.timed_out:
+                        break
                     continue
                 r_cb = cb_outcome.value
                 if r_cb.status_code == 200:
                     suggestions = r_cb.json() or []
-                    for item in suggestions[:5]:
+                    cb_candidates = []
+                    for item in suggestions[:6]:
                         cname = str(item.get("name") or "").strip()
                         cdom = str(item.get("domain") or "").strip().lower()
                         if not cname or not cdom or "." not in cdom:
@@ -1027,16 +1303,22 @@ class DuckDuckGoSearchTool:
                         extra_words = set(c_words) - set(comp_tokens) - {"ltd", "limited", "inc", "corp", "pvt", "group", "llc"}
                         if cdom.endswith(".org") or (extra_words & noise_words):
                             continue
-                        exact_hit = (c_slug == comp_slug) or all(tok in c_slug for tok in comp_tokens)
+                        if wants_india and (cdom.endswith((".bd", "bd.com", ".pk", ".co.nz", ".co.uk", ".de", ".ir", ".ru", ".cn", ".br", ".tr", ".fr", ".es", ".it", ".jp", ".kr", ".za")) or "bangladesh" in cname.lower()):
+                            continue
+                        exact_hit = (c_slug == comp_slug) or all(tok in c_words for tok in comp_tokens)
                         if not exact_hit or len(extra_words) > 1:
                             continue
                         cand_url = normalize_search_url(f"https://{cdom}")
                         if cand_url:
-                            results.append({
-                                "title": f"{cname} | Official Website ({cdom})",
-                                "url": cand_url,
-                                "snippet": f"{cname} official corporate domain verified via company directory ({cdom}).",
-                            })
+                            loc_prio = 1 if (wants_india and (cdom.endswith((".in", ".co.in")) or "india" in cdom)) else 0
+                            cb_candidates.append((loc_prio, cname, cdom, cand_url))
+                    cb_candidates.sort(key=lambda t: t[0], reverse=True)
+                    for _, cname, cdom, cand_url in cb_candidates:
+                        results.append({
+                            "title": f"{cname} | Official Website ({cdom})",
+                            "url": cand_url,
+                            "snippet": f"{cname} official corporate domain verified via company directory ({cdom}).",
+                        })
                     if results:
                         break
             except Exception as e:
@@ -1067,69 +1349,65 @@ class DuckDuckGoSearchTool:
                     params={"action": "query", "list": "search", "srsearch": comp, "format": "json"},
                     headers=wiki_headers,
                 )
-                if w_outcome.timed_out:
-                    last_err = _provider_error("wikipedia_search", w_outcome)
-                elif w_outcome.error is not None:
+                if w_outcome.timed_out or w_outcome.error is not None:
                     last_err = _provider_error("wikipedia_search", w_outcome)
                 else:
                     r_w = w_outcome.value
-                    if r_w.status_code == 200:
-                        hits = (r_w.json().get("query") or {}).get("search") or []
-                        if hits:
-                            pid = hits[0].get("pageid")
-                            page_title = str(hits[0].get("title") or "")
-                            snippet_html = str(hits[0].get("snippet") or "")
-                            hit_text = f"{page_title} {re.sub(r'<[^>]+>', ' ', snippet_html)}".lower()
-                            if all(tok in re.sub(r"[^a-z0-9\s]", "", hit_text) for tok in comp_tokens[:2]):
-                                p_outcome = _bounded_provider_get(
-                                    "https://en.wikipedia.org/w/api.php",
-                                    (self.connect_timeout, min(4.0, self.read_timeout)),
-                                    "wikipedia_page_detail",
-                                    params={
-                                        "action": "query",
-                                        "pageids": pid,
-                                        "prop": "extlinks|extracts",
-                                        "exintro": 1,
-                                        "explaintext": 1,
-                                        "ellimit": 12,
-                                        "format": "json",
-                                    },
-                                    headers=wiki_headers,
+                if r_w is not None and r_w.status_code == 200:
+                    hits = (r_w.json().get("query") or {}).get("search") or []
+                    if hits:
+                        pid = hits[0].get("pageid")
+                        page_title = str(hits[0].get("title") or "")
+                        snippet_html = str(hits[0].get("snippet") or "")
+                        hit_text = f"{page_title} {re.sub(r'<[^>]+>', ' ', snippet_html)}".lower()
+                        if all(tok in re.sub(r"[^a-z0-9\s]", "", hit_text) for tok in comp_tokens[:2]):
+                            p_outcome = _bounded_provider_get(
+                                "https://en.wikipedia.org/w/api.php",
+                                (self.connect_timeout, min(4.0, self.read_timeout)),
+                                "wikipedia_page_detail",
+                                params={
+                                    "action": "query",
+                                    "pageids": pid,
+                                    "prop": "extlinks|extracts",
+                                    "exintro": 1,
+                                    "explaintext": 1,
+                                    "ellimit": 12,
+                                    "format": "json",
+                                },
+                                headers=wiki_headers,
+                            )
+                            if p_outcome.timed_out or p_outcome.error is not None:
+                                last_err = _provider_error("wikipedia_page_detail", p_outcome)
+                            else:
+                                r_p = p_outcome.value
+                            if r_p is not None and r_p.status_code == 200:
+                                pg = (r_p.json().get("query") or {}).get("pages", {}).get(str(pid), {})
+                                extract = _clean_text(pg.get("extract") or "")[:280]
+                                ext_media_skip = (
+                                    "economictimes", "forbes", "reuters", "bloomberg", "cnbc", "livemint",
+                                    "businesstoday", "business-standard", "timesofindia", "dnaindia", "bseindia",
+                                    "nseindia", "theguardian", "nytimes", "wsj", "ft.com", "rediff", "youtube",
+                                    "businessinsider", "techcrunch", "wired", "zdnet", "bbc", "cnn", "apnews",
+                                    "washingtonpost", "sec.gov", "linkedin", "twitter", "facebook", "instagram",
                                 )
-                                if p_outcome.timed_out:
-                                    last_err = _provider_error("wikipedia_page_detail", p_outcome)
-                                elif p_outcome.error is not None:
-                                    last_err = _provider_error("wikipedia_page_detail", p_outcome)
-                                else:
-                                    r_p = p_outcome.value
-                                    if r_p.status_code == 200:
-                                        pg = (r_p.json().get("query") or {}).get("pages", {}).get(str(pid), {})
-                                        extract = _clean_text(pg.get("extract") or "")[:280]
-                                        ext_media_skip = (
-                                            "economictimes", "forbes", "reuters", "bloomberg", "cnbc", "livemint",
-                                            "businesstoday", "business-standard", "timesofindia", "dnaindia", "bseindia",
-                                            "nseindia", "theguardian", "nytimes", "wsj", "ft.com", "rediff", "youtube",
-                                            "businessinsider", "techcrunch", "wired", "zdnet", "bbc", "cnn", "apnews",
-                                            "washingtonpost", "sec.gov", "linkedin", "twitter", "facebook", "instagram",
-                                        )
-                                        for ext in (pg.get("extlinks") or []):
-                                            raw_ext = str(ext.get("*") or "").strip()
-                                            norm_ext = normalize_search_url(raw_ext)
-                                            if not norm_ext or norm_ext.lower().endswith(".pdf"):
-                                                continue
-                                            parsed_ext = urllib.parse.urlparse(norm_ext)
-                                            host = (parsed_ext.hostname or "").lower()
-                                            if not host or any(m in host for m in ext_media_skip):
-                                                continue
-                                            path_depth = len([seg for seg in (parsed_ext.path or "").split("/") if seg])
-                                            host_matches = any(tok in host.replace(".", "") for tok in comp_tokens if len(tok) >= 4)
-                                            if host_matches or path_depth == 0:
-                                                results.append({
-                                                    "title": f"{page_title} — Official Site",
-                                                    "url": norm_ext,
-                                                    "snippet": extract or f"{page_title} official site referenced by Wikipedia.",
-                                                })
-                                                break
+                                for ext in (pg.get("extlinks") or []):
+                                    raw_ext = str(ext.get("*") or "").strip()
+                                    norm_ext = normalize_search_url(raw_ext)
+                                    if not norm_ext or norm_ext.lower().endswith(".pdf"):
+                                        continue
+                                    parsed_ext = urllib.parse.urlparse(norm_ext)
+                                    host = (parsed_ext.hostname or "").lower()
+                                    if not host or any(m in host for m in ext_media_skip):
+                                        continue
+                                    path_depth = len([seg for seg in (parsed_ext.path or "").split("/") if seg])
+                                    host_matches = any(tok in host.replace(".", "") for tok in comp_tokens if len(tok) >= 4)
+                                    if host_matches or path_depth == 0:
+                                        results.append({
+                                            "title": f"{page_title} — Official Site",
+                                            "url": norm_ext,
+                                            "snippet": extract or f"{page_title} official site referenced by Wikipedia.",
+                                        })
+                                        break
             except Exception as e:
                 last_err = sanitize_log_text(str(e))
             finally:
@@ -1143,25 +1421,85 @@ class DuckDuckGoSearchTool:
         cleaned = _dedupe_and_clean_results(results, limit)
         return cleaned, (None if cleaned else last_err)
 
+    def _run_rss_subprovider(
+        self,
+        provider_name: str,
+        fn: Any,
+        query: str,
+        limit: int,
+        deadline: Optional[float],
+        fraction: float = 1.0,
+    ) -> Tuple[List[Dict[str, str]], Optional[str], Dict[str, Any]]:
+        """Execute one RSS/reference subprovider with exception safety, timeout clamping, and diagnostics."""
+        rem = self._remaining_budget(deadline)
+        if rem is not None and rem <= 0.05:
+            err = f"Timeout querying {provider_name}: discovery deadline exceeded"
+            return [], err, self._make_provider_diag(
+                provider_name, "skipped_deadline", 0.0, timed_out=True, error=err, query=query,
+            )
+
+        t0 = time.monotonic()
+        has_tls_ct = hasattr(self._tls, "connect_timeout")
+        has_tls_rt = hasattr(self._tls, "read_timeout")
+        prev_tls_ct = getattr(self._tls, "connect_timeout", None)
+        prev_tls_rt = getattr(self._tls, "read_timeout", None)
+        res: List[Dict[str, str]] = []
+        err: Optional[str] = None
+        if deadline is not None:
+            c_to, r_to, _ = self._clamped_timeouts(deadline, max_read=3.2, fraction=fraction)
+            self._tls.connect_timeout = c_to
+            self._tls.read_timeout = r_to
+        try:
+            res, err = fn(query, limit)
+        except requests.exceptions.Timeout as e:
+            err = f"Timeout querying {provider_name}: {sanitize_log_text(str(e))}"
+        except Exception as e:
+            err = sanitize_log_text(str(e)) or f"{type(e).__name__} in {provider_name}"
+        finally:
+            if has_tls_ct:
+                self._tls.connect_timeout = prev_tls_ct
+            elif hasattr(self._tls, "connect_timeout"):
+                delattr(self._tls, "connect_timeout")
+            if has_tls_rt:
+                self._tls.read_timeout = prev_tls_rt
+            elif hasattr(self._tls, "read_timeout"):
+                delattr(self._tls, "read_timeout")
+
+        elapsed = time.monotonic() - t0
+        is_to = self._is_timeout_error(err)
+        if res:
+            p_status = "success"
+        elif err:
+            p_status = "timeout" if is_to else "failed"
+        else:
+            p_status = "empty"
+        diag = self._make_provider_diag(
+            provider_name, p_status, elapsed, results_count=len(res or []), timed_out=is_to, error=err, query=query,
+        )
+        return res or [], err, diag
+
     def _search_rss_fallback(
         self,
         query: str,
         limit: int,
+        skip_reference_lookup: bool = False,
         include_news: bool = True,
     ) -> Tuple[List[Dict[str, str]], str, Optional[str]]:
-        """
-        Run pure-Python company reference lookup and (optionally) news RSS fallbacks.
-
-        `include_news=False` is used for primary company discovery so news articles can never
-        short-circuit or seed company identities.
-        """
+        """Run fast pure-Python company reference and optional Bing/Google News RSS fallbacks."""
         q_low = (query or "").lower()
         merged: List[Dict[str, str]] = []
         used_backends: List[str] = []
         errors: List[str] = []
+        sub_diags: List[Dict[str, Any]] = []
+        deadline = getattr(self, "_current_call_deadline", None)
 
-        if any(m in q_low for m in ("official website", "corporate website", "overview products services", "companies")):
-            res_ref, err_ref = self._search_company_reference_lookup(query, limit)
+        if (not skip_reference_lookup) and any(
+            m in q_low for m in ("official website", "corporate website", "overview products services", "companies")
+        ):
+            res_ref, err_ref, diag_ref = self._run_rss_subprovider(
+                "reference_lookup", self._search_company_reference_lookup, query, limit, deadline, fraction=0.5,
+            )
+            sub_diags.append(diag_ref)
             if res_ref:
                 merged.extend(res_ref)
                 used_backends.append("reference_lookup")
@@ -1169,194 +1507,532 @@ class DuckDuckGoSearchTool:
                 errors.append(err_ref)
 
         if not include_news:
-            deduped = _dedupe_and_clean_results(merged, limit)
-            return deduped, ("+".join(dict.fromkeys(used_backends)) or "reference_only"), (
-                "; ".join(errors) if errors and not deduped else None
-            )
+            self._last_rss_provider_diagnostics = sub_diags
+            deduped = _prioritize_official_urls(_dedupe_and_clean_results(merged, limit))
+            backend_label = "+".join(dict.fromkeys(used_backends)) or "reference_only"
+            return deduped, backend_label, ("; ".join(dict.fromkeys(errors)) if errors and not deduped else None)
 
-        res_bn, err_bn = self._search_bing_news_rss(query, limit)
-        if res_bn:
-            merged.extend(res_bn)
-            used_backends.append("bing_news_rss")
-        elif err_bn:
-            errors.append(err_bn)
+        now = time.time()
+        with self._state_lock:
+            bing_rss_cd = float(getattr(self, "_bing_rss_cooldown_until", 0.0) or 0.0)
+        if now >= bing_rss_cd:
+            rem_bn = self._remaining_budget(deadline)
+            bn_frac = 0.55 if (rem_bn is not None and rem_bn > 0.8) else 1.0
+            res_bn, err_bn, diag_bn = self._run_rss_subprovider(
+                "bing_news_rss", self._search_bing_news_rss, query, limit, deadline, fraction=bn_frac,
+            )
+            sub_diags.append(diag_bn)
+            if res_bn:
+                merged.extend(res_bn)
+                used_backends.append("bing_news_rss")
+            elif err_bn:
+                errors.append(err_bn)
+                if self._is_timeout_error(err_bn) or "http 429" in err_bn.lower() or "http 403" in err_bn.lower():
+                    with self._state_lock:
+                        self._bing_rss_cooldown_until = time.time() + 180.0
+        else:
+            cd_err = "Bing News RSS in cooldown after timeout/rate-limit"
+            sub_diags.append(
+                self._make_provider_diag("bing_news_rss", "skipped_cooldown", 0.0, timed_out=False, error=cd_err, query=query)
+            )
+            errors.append(cd_err)
 
         if len(merged) < limit:
-            res_gn, err_gn = self._search_google_news_rss(query, limit)
+            res_gn, err_gn, diag_gn = self._run_rss_subprovider(
+                "google_news_rss", self._search_google_news_rss, query, limit, deadline, fraction=1.0,
+            )
+            sub_diags.append(diag_gn)
             if res_gn:
                 merged.extend(res_gn)
                 used_backends.append("google_news_rss")
             elif err_gn:
                 errors.append(err_gn)
 
-        deduped = _dedupe_and_clean_results(merged, limit)
+        self._last_rss_provider_diagnostics = sub_diags
+        deduped = _prioritize_official_urls(_dedupe_and_clean_results(merged, limit))
         backend_label = "+".join(dict.fromkeys(used_backends)) or "news_rss"
-        return deduped, backend_label, ("; ".join(errors) if errors and not deduped else None)
+        return deduped, backend_label, ("; ".join(dict.fromkeys(errors)) if errors and not deduped else None)
+
+    def _run_ddgs_backend(
+        self,
+        clean_query: str,
+        limit: int,
+        backend_opt: str,
+        effective_deadline: Optional[float],
+    ) -> Tuple[List[Dict[str, str]], Optional[str], Dict[str, Any]]:
+        """Execute a single DDGS backend safely under cooldown & deadline constraints."""
+        with self._state_lock:
+            ddgs_cd = float(getattr(self, "_ddgs_tls_cooldown_until", 0.0) or 0.0)
+        if time.time() < ddgs_cd:
+            err_cd = "DDGS in cooldown after host transport/TLS failure"
+            return [], err_cd, self._make_provider_diag(
+                f"ddgs:{backend_opt}", "skipped_cooldown", 0.0, timed_out=False, error=err_cd, query=clean_query,
+            )
+        rem_d = self._remaining_budget(effective_deadline)
+        if rem_d is not None and rem_d <= 0.05:
+            err_dl = "Discovery deadline exceeded"
+            return [], err_dl, self._make_provider_diag(
+                f"ddgs:{backend_opt}", "skipped_deadline", 0.0, timed_out=True, error=err_dl, query=clean_query,
+            )
+
+        t_d0 = time.monotonic()
+        res_d: List[Dict[str, str]] = []
+        err_d: Optional[str] = None
+        try:
+            res_d, err_d = self._search_ddgs_isolated(clean_query, limit, backend_opt)
+        except Exception as e:
+            res_d, err_d = [], sanitize_log_text(str(e)) or f"{type(e).__name__} in ddgs:{backend_opt}"
+        d_elapsed = time.monotonic() - t_d0
+        d_to = self._is_timeout_error(err_d)
+        if res_d:
+            diag = self._make_provider_diag(
+                f"ddgs:{backend_opt}", "success", d_elapsed, results_count=len(res_d), query=clean_query,
+            )
+            return res_d, None, diag
+
+        if err_d and self._is_hard_transport_failure(err_d):
+            with self._state_lock:
+                self._ddgs_tls_cooldown_until = time.time() + 180.0
+
+        diag = self._make_provider_diag(
+            f"ddgs:{backend_opt}",
+            "timeout" if d_to else ("failed" if err_d else "empty"),
+            d_elapsed,
+            results_count=0,
+            timed_out=d_to,
+            error=err_d,
+            query=clean_query,
+        )
+        return [], err_d, diag
 
     def search_with_status(
         self,
         query: str,
         max_results: Optional[int] = None,
         mode: str = "auto",
+        deadline: Optional[float] = None,
+        prefer_official_sources: bool = False,
     ) -> Dict[str, Any]:
-        """
-        Runs search and returns explicit status ('SUCCESS', 'NO_RESULTS', 'FAILED') and metadata.
-
-        `mode` separates the two Phase 2A workflows:
-          * "discovery" - non-news company sources only (news RSS is never consulted).
-          * "research"  - news/buying-signal sources only (used strictly for enrichment).
-          * "auto"      - legacy waterfall, preserved for existing callers.
-        """
+        """Runs search with mode-aware fallbacks, deadline bounds, and per-provider diagnostics."""
         if not query or not query.strip():
-            return {
+            empty_res = {
                 "status": "NO_RESULTS",
                 "results": [],
                 "error": None,
                 "backend": None,
+                "elapsed_seconds": 0.0,
+                "timed_out": False,
+                "provider_diagnostics": [],
             }
+            self.last_search_diagnostics = empty_res
+            return empty_res
 
         mode_norm = (mode or "auto").strip().lower()
         if mode_norm not in ("auto", "discovery", "research"):
             mode_norm = "auto"
+        search_start = time.monotonic()
         limit = max_results or self.max_results
         clean_query = query.strip()
 
-        cached = self._cache_get(clean_query, limit, mode_norm)
+        cached = self._cache_get(
+            clean_query, limit, prefer_official_sources=prefer_official_sources, mode=mode_norm
+        )
         if cached is not None:
+            self.last_search_diagnostics = cached
             return cached
 
-        if mode_norm == "research":
-            res_news, news_backend, news_err = self._search_rss_fallback(
-                clean_query, limit, include_news=True
-            )
-            if res_news:
-                self._cache_set(clean_query, limit, "SUCCESS", res_news, None, news_backend, mode_norm)
-                return {
-                    "status": "SUCCESS",
-                    "results": res_news,
-                    "error": None,
-                    "backend": news_backend,
-                    "source_type": "news_enrichment",
-                }
-            if news_err:
+        effective_deadline = deadline if deadline is not None else getattr(self, "_active_deadline", None)
+        prev_in_call = getattr(self._tls, "in_search_call", False)
+        prev_call_deadline = getattr(self, "_current_call_deadline", None)
+        self._tls.in_search_call = True
+        self._current_call_deadline = effective_deadline
+
+        provider_diagnostics: List[Dict[str, Any]] = []
+        step_errors: List[str] = []
+        saw_clean_empty = False
+        last_error: Optional[str] = None
+        err_u: Optional[str] = None
+
+        def _finalize(
+            status: str,
+            results: List[Dict[str, str]],
+            error: Optional[str],
+            backend: Optional[str],
+        ) -> Dict[str, Any]:
+            qa_filtered = [r for r in (results or []) if not _is_excluded_qa_or_forum_url(r.get("url", ""))]
+            ordered_results = _prioritize_official_urls(qa_filtered) if prefer_official_sources else qa_filtered
+            elapsed_total = round(max(0.0, time.monotonic() - search_start), 3)
+            timed_out_any = any(d.get("timed_out") for d in provider_diagnostics)
+            if status in ("SUCCESS", "NO_RESULTS") and backend:
+                self._cache_set(
+                    clean_query,
+                    limit,
+                    status,
+                    ordered_results,
+                    None,
+                    backend,
+                    provider_diagnostics,
+                    prefer_official_sources=prefer_official_sources,
+                    mode=mode_norm,
+                )
+            payload = {
+                "status": status,
+                "results": ordered_results,
+                "error": sanitize_log_text(error) if error else None,
+                "backend": backend,
+                "elapsed_seconds": elapsed_total,
+                "timed_out": timed_out_any if status == "FAILED" else False,
+                "provider_diagnostics": provider_diagnostics,
+            }
+            self.last_search_diagnostics = payload
+            return payload
+
+        try:
+            if mode_norm == "research":
+                self._last_rss_provider_diagnostics = []
+                research_backend = "news_rss"
+                research_err: Optional[str] = None
+                try:
+                    res_news, research_backend, research_err = self._search_rss_fallback(
+                        clean_query, limit, skip_reference_lookup=True, include_news=True
+                    )
+                except requests.exceptions.Timeout as e:
+                    research_err = f"Timeout in news RSS: {sanitize_log_text(str(e))}"
+                except Exception as e:
+                    research_err = sanitize_log_text(str(e)) or f"{type(e).__name__} in news_rss"
+                provider_diagnostics.extend(self._last_rss_provider_diagnostics)
+                if res_news:
+                    return _finalize("SUCCESS", res_news, None, research_backend)
+                if research_err:
+                    return _finalize("FAILED", [], research_err, None)
+                return _finalize("NO_RESULTS", [], None, None)
+
+            # 1. Pure-Python DuckDuckGo scraper (respecting cooldown & deadline)
+            now = time.time()
+            with self._state_lock:
+                ddg_cooldown_until = float(getattr(self, "_ddg_cooldown_until", 0.0) or 0.0)
+            res_u: List[Dict[str, str]] = []
+            if effective_deadline is not None and (effective_deadline - time.monotonic()) <= 0.05:
+                err_u = "Timeout querying DuckDuckGo: discovery deadline exceeded"
+                provider_diagnostics.append(
+                    self._make_provider_diag("urllib_html", "skipped_deadline", 0.0, timed_out=True, error=err_u, query=clean_query)
+                )
+                return _finalize("FAILED", [], err_u, None)
+
+            if now >= ddg_cooldown_until:
+                t_u0 = time.monotonic()
+                has_ct_u = hasattr(self._tls, "connect_timeout")
+                has_rt_u = hasattr(self._tls, "read_timeout")
+                prev_ct_u = getattr(self._tls, "connect_timeout", None)
+                prev_rt_u = getattr(self._tls, "read_timeout", None)
+                try:
+                    c_to, r_to, _ = self._clamped_timeouts(
+                        effective_deadline, max_read=min(self._read_timeout, 1.4), fraction=0.25
+                    )
+                    if effective_deadline is not None:
+                        c_to = min(c_to, 1.0)
+                        r_to = min(r_to, 1.2)
+                    self._tls.connect_timeout = c_to
+                    self._tls.read_timeout = r_to
+                    res_u, err_u = self._search_urllib(clean_query, limit)
+                except requests.exceptions.Timeout as e:
+                    res_u, err_u = [], f"Timeout querying DuckDuckGo: {sanitize_log_text(str(e))}"
+                except Exception as e:
+                    res_u, err_u = [], sanitize_log_text(str(e)) or f"{type(e).__name__} in urllib_html"
+                finally:
+                    if has_ct_u:
+                        self._tls.connect_timeout = prev_ct_u
+                    elif hasattr(self._tls, "connect_timeout"):
+                        delattr(self._tls, "connect_timeout")
+                    if has_rt_u:
+                        self._tls.read_timeout = prev_rt_u
+                    elif hasattr(self._tls, "read_timeout"):
+                        delattr(self._tls, "read_timeout")
+
+                u_elapsed = time.monotonic() - t_u0
+                u_to = self._is_timeout_error(err_u)
+                provider_diagnostics.append(
+                    self._make_provider_diag(
+                        "urllib_html",
+                        "success" if res_u else ("timeout" if u_to else ("failed" if err_u else "empty")),
+                        u_elapsed,
+                        results_count=len(res_u or []),
+                        timed_out=u_to,
+                        error=err_u,
+                        query=clean_query,
+                    )
+                )
+                if res_u:
+                    return _finalize("SUCCESS", res_u, None, "urllib_html")
+                if err_u and (u_to or any(tok in err_u.lower() for tok in ("challenge", "202"))):
+                    with self._state_lock:
+                        self._ddg_cooldown_until = time.time() + 180.0
+            else:
+                err_u = "DuckDuckGo endpoint in cooldown after challenge/timeout"
+                provider_diagnostics.append(
+                    self._make_provider_diag("urllib_html", "skipped_cooldown", 0.0, timed_out=False, error=err_u, query=clean_query)
+                )
+
+            if err_u is None and not res_u:
+                saw_clean_empty = True
+            elif err_u:
+                last_error = err_u
+                step_errors.append(err_u)
+
+            urllib_hard_fail = self._is_hard_transport_failure(err_u)
+
+            # Fast official-source path: prioritize reference_lookup + ddgs:auto web pages ahead of news RSS
+            pref_merged: List[Dict[str, str]] = []
+            pref_backends: List[str] = []
+            ran_ref_already = False
+            ddgs_auto_attempted = False
+            ddgs_yahoo_attempted = False
+            if prefer_official_sources and not urllib_hard_fail:
+                q_low = clean_query.lower()
+                if any(m in q_low for m in ("official website", "corporate website", "overview products services")):
+                    ran_ref_already = True
+                    res_ref, err_ref, diag_ref = self._run_rss_subprovider(
+                        "reference_lookup", self._search_company_reference_lookup, clean_query, limit, effective_deadline, fraction=0.45,
+                    )
+                    provider_diagnostics.append(diag_ref)
+                    if res_ref:
+                        pref_merged.extend(res_ref)
+                        pref_backends.append("reference_lookup")
+                    elif err_ref:
+                        step_errors.append(err_ref)
+
+                rem_pref = self._remaining_budget(effective_deadline)
+                err_da: Optional[str] = None
+                if rem_pref is None or rem_pref > 0.55:
+                    ddgs_auto_attempted = True
+                    res_da, err_da, diag_da = self._run_ddgs_backend(
+                        clean_query, limit, "auto", effective_deadline
+                    )
+                    provider_diagnostics.append(diag_da)
+                    if res_da:
+                        pref_merged.extend(res_da)
+                        pref_backends.append("auto")
+                    elif err_da is None:
+                        saw_clean_empty = True
+                    else:
+                        last_error = err_da
+                        step_errors.append(err_da)
+
+                # If ddgs:auto hit a TLS protocol error (e.g. 0x304) or lacked an official domain, try yahoo backend quickly
+                rem_y = self._remaining_budget(effective_deadline)
+                if (
+                    not _has_non_aggregator_result(pref_merged)
+                    and (err_da is None or not self._is_hard_transport_failure(err_da))
+                    and (rem_y is None or rem_y >= 1.2)
+                ):
+                    ddgs_yahoo_attempted = True
+                    res_dy, err_dy, diag_dy = self._run_ddgs_backend(
+                        clean_query, limit, "yahoo", effective_deadline
+                    )
+                    provider_diagnostics.append(diag_dy)
+                    if res_dy:
+                        pref_merged.extend(res_dy)
+                        pref_backends.append("yahoo")
+                    elif err_dy is None:
+                        saw_clean_empty = True
+                    else:
+                        last_error = err_dy
+                        step_errors.append(err_dy)
+
+                pref_clean = _prioritize_official_urls(_dedupe_and_clean_results(pref_merged, limit))
+                if pref_clean and (_has_non_aggregator_result(pref_clean) or len(pref_clean) >= min(limit, 3)):
+                    return _finalize("SUCCESS", pref_clean, None, "+".join(dict.fromkeys(pref_backends)) or "auto")
+
+            # 2. Pure-Python reference lookup + Bing/Google News RSS fallback
+            if not urllib_hard_fail:
+                rem_rss = self._remaining_budget(effective_deadline)
+                if rem_rss is not None and rem_rss <= 0.05:
+                    provider_diagnostics.append(
+                        self._make_provider_diag("rss_fallback", "skipped_deadline", 0.0, timed_out=True, error="Discovery deadline exceeded", query=clean_query)
+                    )
+                else:
+                    self._last_rss_provider_diagnostics = []
+                    t_r0 = time.monotonic()
+                    res_rss: List[Dict[str, str]] = []
+                    rss_backend = "news_rss"
+                    err_rss: Optional[str] = None
+                    try:
+                        res_rss, rss_backend, err_rss = self._search_rss_fallback(
+                            clean_query,
+                            limit,
+                            skip_reference_lookup=ran_ref_already,
+                            include_news=(mode_norm == "auto"),
+                        )
+                    except requests.exceptions.Timeout as e:
+                        err_rss = f"Timeout in RSS fallback: {sanitize_log_text(str(e))}"
+                    except Exception as e:
+                        err_rss = sanitize_log_text(str(e)) or f"{type(e).__name__} in rss_fallback"
+                    r_elapsed = time.monotonic() - t_r0
+
+                    if self._last_rss_provider_diagnostics:
+                        provider_diagnostics.extend(self._last_rss_provider_diagnostics)
+                    else:
+                        r_to = self._is_timeout_error(err_rss)
+                        provider_diagnostics.append(
+                            self._make_provider_diag(
+                                rss_backend or "rss_fallback",
+                                "success" if res_rss else ("timeout" if r_to else ("failed" if err_rss else "empty")),
+                                r_elapsed,
+                                results_count=len(res_rss or []),
+                                timed_out=r_to,
+                                error=err_rss,
+                                query=clean_query,
+                            )
+                        )
+                    combined_rss = _dedupe_and_clean_results(pref_merged + res_rss, limit) if pref_merged else res_rss
+                    if combined_rss:
+                        backend_out = "+".join(dict.fromkeys([*pref_backends, rss_backend])) if pref_merged else rss_backend
+                        return _finalize("SUCCESS", combined_rss, None, backend_out)
+                    if err_rss:
+                        last_error = err_rss
+                        step_errors.append(err_rss)
+
+            if pref_merged:
+                pref_only = _prioritize_official_urls(_dedupe_and_clean_results(pref_merged, limit))
+                if pref_only:
+                    return _finalize("SUCCESS", pref_only, None, "+".join(dict.fromkeys(pref_backends)) or "auto")
+
+            # 3. Validated Bing HTML fallback when RSS returns zero items (non-fatal on Bing timeout/error)
+            if not urllib_hard_fail and err_u is not None:
+                now_b = time.time()
+                with self._state_lock:
+                    bing_cd = float(getattr(self, "_bing_cooldown_until", 0.0) or 0.0)
+                rem_b = self._remaining_budget(effective_deadline)
+                if rem_b is not None and rem_b <= 0.05:
+                    provider_diagnostics.append(
+                        self._make_provider_diag("bing_html", "skipped_deadline", 0.0, timed_out=True, error="Discovery deadline exceeded", query=clean_query)
+                    )
+                elif now_b < bing_cd:
+                    cd_b_err = "Bing HTML endpoint in cooldown after timeout/challenge"
+                    provider_diagnostics.append(
+                        self._make_provider_diag("bing_html", "skipped_cooldown", 0.0, timed_out=False, error=cd_b_err, query=clean_query)
+                    )
+                else:
+                    t_b0 = time.monotonic()
+                    has_ct_b = hasattr(self._tls, "connect_timeout")
+                    has_rt_b = hasattr(self._tls, "read_timeout")
+                    prev_ct_b = getattr(self._tls, "connect_timeout", None)
+                    prev_rt_b = getattr(self._tls, "read_timeout", None)
+                    res_b: List[Dict[str, str]] = []
+                    err_b: Optional[str] = None
+                    try:
+                        b_frac = 0.55 if (rem_b is not None and rem_b > 0.8) else 0.75
+                        c_to, r_to, _ = self._clamped_timeouts(effective_deadline, fraction=b_frac)
+                        self._tls.connect_timeout = c_to
+                        self._tls.read_timeout = r_to
+                        res_b, err_b = self._search_bing_html(clean_query, limit)
+                    except requests.exceptions.Timeout as e:
+                        res_b, err_b = [], f"Timeout querying Bing search: {sanitize_log_text(str(e))}"
+                    except Exception as e:
+                        res_b, err_b = [], sanitize_log_text(str(e)) or f"{type(e).__name__} in bing_html"
+                    finally:
+                        if has_ct_b:
+                            self._tls.connect_timeout = prev_ct_b
+                        elif hasattr(self._tls, "connect_timeout"):
+                            delattr(self._tls, "connect_timeout")
+                        if has_rt_b:
+                            self._tls.read_timeout = prev_rt_b
+                        elif hasattr(self._tls, "read_timeout"):
+                            delattr(self._tls, "read_timeout")
+
+                    b_elapsed = time.monotonic() - t_b0
+                    b_to = self._is_timeout_error(err_b)
+                    if res_b and self._bing_results_match_query(clean_query, res_b):
+                        with self._state_lock:
+                            self._bing_decoy_streak = 0
+                        provider_diagnostics.append(
+                            self._make_provider_diag("bing_html", "success", b_elapsed, results_count=len(res_b), query=clean_query)
+                        )
+                        return _finalize("SUCCESS", res_b, None, "bing_html")
+
+                    if res_b and not self._bing_results_match_query(clean_query, res_b):
+                        err_b = err_b or "Bing HTML results rejected as off-query/decoy"
+                        with self._state_lock:
+                            self._bing_decoy_streak += 1
+                            if self._bing_decoy_streak >= 2:
+                                self._bing_cooldown_until = time.time() + 120.0
+
+                    if err_b and (b_to or "challenge" in err_b.lower()):
+                        with self._state_lock:
+                            self._bing_cooldown_until = time.time() + 180.0
+
+                    provider_diagnostics.append(
+                        self._make_provider_diag(
+                            "bing_html",
+                            "timeout" if b_to else ("failed" if err_b else "empty"),
+                            b_elapsed,
+                            results_count=0,
+                            timed_out=b_to,
+                            error=err_b,
+                            query=clean_query,
+                        )
+                    )
+                    if err_b is None and not res_b:
+                        saw_clean_empty = True
+                    elif err_b:
+                        last_error = err_b
+                        step_errors.append(err_b)
+
+            # 4. Isolated DDGS backends as resilient fallback (preserving duckduckgo ahead of yahoo/brave)
+            ddgs_backends = [] if ddgs_auto_attempted else ["auto"]
+            ddgs_backends.append("duckduckgo")
+            if not ddgs_yahoo_attempted:
+                ddgs_backends.append("yahoo")
+            ddgs_backends.append("brave")
+            for idx, backend_opt in enumerate(ddgs_backends):
+                rem_d = self._remaining_budget(effective_deadline)
+                if rem_d is not None and rem_d <= 0.05:
+                    provider_diagnostics.append(
+                        self._make_provider_diag(f"ddgs:{backend_opt}", "skipped_deadline", 0.0, timed_out=True, error="Discovery deadline exceeded", query=clean_query)
+                    )
+                    break
+
+                res_d, err_d, diag_d = self._run_ddgs_backend(clean_query, limit, backend_opt, effective_deadline)
+                provider_diagnostics.append(diag_d)
+                d_elapsed = float(diag_d.get("elapsed_seconds") or 0.0)
+                if res_d:
+                    return _finalize("SUCCESS", res_d, None, backend_opt)
+
+                if err_d is None:
+                    saw_clean_empty = True
+                else:
+                    last_error = err_d
+                    step_errors.append(err_d)
+                    if idx == 0 and (urllib_hard_fail or self._is_hard_transport_failure(err_d)):
+                        break
+
+                rem_after = self._remaining_budget(effective_deadline)
+                if effective_deadline is not None and (rem_after is None or rem_after < 3.0 or (d_elapsed >= 1.5 and rem_after < 4.5)):
+                    # Under tight wall-clock deadlines, avoid spawning multiple sequential Python subprocesses
+                    break
+                if idx + 1 < len(ddgs_backends) and (rem_after is None or rem_after > 0.15):
+                    time.sleep(0.05 if rem_after is None else min(0.05, rem_after * 0.2))
+
+            any_timed_out = any(d.get("timed_out") for d in provider_diagnostics)
+            if saw_clean_empty and not any_timed_out and not (last_error and ("timed out" in last_error.lower() or "challenge" in last_error.lower())):
+                return _finalize("NO_RESULTS", [], None, "clean_empty")
+
+            unique_errs = list(dict.fromkeys(e for e in step_errors if e))
+            combined_error = "; ".join(unique_errs[:3]) if unique_errs else (last_error or "Search returned 0 results")
+            if last_error or any_timed_out:
                 return {
                     "status": "FAILED",
                     "results": [],
-                    "error": news_err,
+                    "error": sanitize_log_text(combined_error),
                     "backend": None,
-                    "source_type": "news_enrichment",
+                    "elapsed_seconds": round(max(0.0, time.monotonic() - search_start), 3),
+                    "timed_out": any_timed_out,
+                    "provider_diagnostics": provider_diagnostics,
                 }
-            return {
-                "status": "NO_RESULTS",
-                "results": [],
-                "error": None,
-                "backend": None,
-                "source_type": "news_enrichment",
-            }
-
-        # 1. Try pure-Python DuckDuckGo scraper first unless in temporary timeout/challenge cooldown
-        now = time.time()
-        ddg_cooldown_until = float(getattr(self, "_ddg_cooldown_until", 0.0) or 0.0)
-        res_u: List[Dict[str, str]] = []
-        err_u: Optional[str] = None
-        if now >= ddg_cooldown_until:
-            orig_rt = self.read_timeout
-            try:
-                # Cap per-endpoint wait so blocked DuckDuckGo doesn't burn the entire discovery budget
-                self.read_timeout = min(orig_rt, 3.0)
-                res_u, err_u = self._search_urllib(clean_query, limit)
-            finally:
-                self.read_timeout = orig_rt
-            if res_u:
-                self._cache_set(clean_query, limit, "SUCCESS", res_u, None, "urllib_html", mode_norm)
-                return {
-                    "status": "SUCCESS",
-                    "results": res_u,
-                    "error": None,
-                    "backend": "urllib_html",
-                    "source_type": "web_search",
-                }
-            if err_u and any(tok in err_u.lower() for tok in ("timed out", "timeout", "challenge", "202")):
-                self._ddg_cooldown_until = time.time() + 180.0
-        else:
-            err_u = "DuckDuckGo endpoint in cooldown after challenge/timeout"
-
-        saw_clean_empty = (err_u is None)
-        last_error = err_u
-        urllib_hard_fail = self._is_hard_transport_failure(err_u)
-
-        # 2. Pure-Python reference lookup + (auto mode only) Bing/Google News RSS fallback.
-        #    In "discovery" mode news RSS is skipped so news can never short-circuit
-        #    primary company discovery.
-        if not urllib_hard_fail:
-            res_rss, rss_backend, err_rss = self._search_rss_fallback(
-                clean_query, limit, include_news=(mode_norm == "auto")
-            )
-            if res_rss:
-                self._cache_set(clean_query, limit, "SUCCESS", res_rss, None, rss_backend, mode_norm)
-                return {
-                    "status": "SUCCESS",
-                    "results": res_rss,
-                    "error": None,
-                    "backend": rss_backend,
-                    "source_type": "company_reference" if "reference" in (rss_backend or "") else "news_enrichment",
-                }
-            if err_rss:
-                last_error = err_rss
-
-        # 3. Validated Bing HTML fallback when RSS returns zero items (e.g., mocked tests or niche queries)
-        if not urllib_hard_fail and err_u is not None:
-            res_b, err_b = self._search_bing_html(clean_query, limit)
-            if res_b and self._bing_results_match_query(clean_query, res_b):
-                self._cache_set(clean_query, limit, "SUCCESS", res_b, None, "bing_html", mode_norm)
-                return {
-                    "status": "SUCCESS",
-                    "results": res_b,
-                    "error": None,
-                    "backend": "bing_html",
-                    "source_type": "web_search",
-                }
-            if err_b is None and not res_b:
-                saw_clean_empty = True
-            elif err_b:
-                last_error = err_b
-
-        # 4. Try isolated DDGS backends as final fallback
-        for idx, backend_opt in enumerate(["lite", "html", "auto"]):
-            res, err = self._search_ddgs_isolated(clean_query, limit, backend_opt)
-            if res:
-                self._cache_set(clean_query, limit, "SUCCESS", res, None, backend_opt, mode_norm)
-                return {
-                    "status": "SUCCESS",
-                    "results": res,
-                    "error": None,
-                    "backend": backend_opt,
-                    "source_type": "web_search",
-                }
-            if err is None:
-                saw_clean_empty = True
-            else:
-                last_error = err
-                # Avoid burning 20+ seconds on remaining DDGS backends when transport/TLS is dead
-                if idx == 0 and (urllib_hard_fail or self._is_hard_transport_failure(err)):
-                    break
-            time.sleep(0.05)
-
-        if saw_clean_empty and not (last_error and ("timed out" in last_error.lower() or "challenge" in last_error.lower())):
-            self._cache_set(clean_query, limit, "NO_RESULTS", [], None, "clean_empty", mode_norm)
-            return {
-                "status": "NO_RESULTS",
-                "results": [],
-                "error": None,
-                "backend": None,
-            }
-
-        return {
-            "status": "FAILED" if last_error else "NO_RESULTS",
-            "results": [],
-            "error": last_error or "Search returned 0 results",
-            "backend": None,
-        }
+            return _finalize("NO_RESULTS", [], None, None)
+        finally:
+            self._current_call_deadline = prev_call_deadline
+            self._tls.in_search_call = prev_in_call
 
     def search(self, query: str, max_results: Optional[int] = None) -> List[Dict[str, str]]:
         res_obj = self.search_with_status(query, max_results)

@@ -2573,13 +2573,13 @@ HTML_PAGE = """<!DOCTYPE html>
                       </div>
                       <div style="display:flex; flex-direction:column; gap:8px; font-size:12px;">
                         <div style="background:var(--color-surface-soft); padding:8px 12px; border-radius:8px; border-left:3px solid #ff4d8b;">
-                          <strong>NVIDIA:</strong> Pitched <em>AI Hardware Benchmarking</em> (98% fit, Blackwell launch trigger)
+                          <strong>NVIDIA:</strong> Pitched <em>AI Hardware Benchmarking</em> (Blackwell launch trigger)
                         </div>
                         <div style="background:var(--color-surface-soft); padding:8px 12px; border-radius:8px; border-left:3px solid #0d9488;">
-                          <strong>Google:</strong> Pitched <em>1M-Token Context Search</em> (96% fit, Gemini 1.5 trigger)
+                          <strong>Google:</strong> Pitched <em>1M-Token Context Search</em> (Gemini 1.5 trigger)
                         </div>
                         <div style="background:var(--color-surface-soft); padding:8px 12px; border-radius:8px; border-left:3px solid #f59e0b;">
-                          <strong>Apex Payments:</strong> Pitched <em>Zero-Setup Direct Dispatch</em> (94% fit, deliverability trigger)
+                          <strong>Apex Payments:</strong> Pitched <em>Zero-Setup Direct Dispatch</em> (deliverability trigger)
                         </div>
                       </div>
                     </div>
@@ -2701,11 +2701,11 @@ HTML_PAGE = """<!DOCTYPE html>
                         <span style="color:#22c55e; font-size:11px; font-weight:700;">READY</span>
                       </div>
                       <div style="background:var(--color-surface-soft); padding:8px 10px; border-radius:6px; font-size:11.5px; color:var(--text-secondary); font-style:italic;">
-                        "Hi Sundar, noticed Google's recent Gemini milestone. At OutreachIQ, we built..."
+                        "Hi [Prospect], noticed your recent milestone. We built..."
                       </div>
                       <div style="display:flex; gap:8px; margin-top:4px;">
-                        <a href="mailto:sundar@google.com?subject=Gemini%20GTM%20Partnership" class="btn-primary" style="padding:6px 12px; font-size:11px; border-radius:9999px; height:auto; text-decoration:none;">✉ Open Mail Client</a>
-                        <a href="https://mail.google.com/mail/?view=cm&fs=1&to=sundar@google.com&su=Gemini%20GTM%20Partnership" target="_blank" class="btn-secondary" style="padding:6px 12px; font-size:11px; border-radius:9999px; height:auto; text-decoration:none;">⚡ Gmail Compose</a>
+                        <a href="mailto:sales@example.com?subject=Gemini%20GTM%20Partnership" class="btn-primary" style="padding:6px 12px; font-size:11px; border-radius:9999px; height:auto; text-decoration:none;">✉ Open Mail Client</a>
+                        <a href="https://mail.google.com/mail/?view=cm&fs=1&to=sales@example.com&su=Gemini%20GTM%20Partnership" target="_blank" class="btn-secondary" style="padding:6px 12px; font-size:11px; border-radius:9999px; height:auto; text-decoration:none;">⚡ Gmail Compose</a>
                       </div>
                     </div>
                   </div>
@@ -2749,12 +2749,27 @@ HTML_PAGE = """<!DOCTYPE html>
 
             <!-- Category Filter Bar & Live Scanner -->
             <div style="margin-top:16px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
-              <div style="display:flex; gap:6px; flex-wrap:wrap;">
-                <button type="button" class="btn-category-filter active" data-cat="all" onclick="triggerMarketMatch('all')">All Major Buyers (20)</button>
-                <button type="button" class="btn-category-filter" data-cat="Enterprise Cloud" onclick="triggerMarketMatch('Enterprise Cloud')">Cloud &amp; SaaS (11)</button>
-                <button type="button" class="btn-category-filter" data-cat="AI & Data" onclick="triggerMarketMatch('AI & Data')">AI &amp; Data Infrastructure (7)</button>
-                <button type="button" class="btn-category-filter" data-cat="Fintech" onclick="triggerMarketMatch('Fintech')">Fintech &amp; Dev Tools (1)</button>
-              </div>
+              <div id="market-category-pills" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
+<script>
+(function(){
+  function renderMarketCategoryPills(settings){
+    var container=document.getElementById('market-category-pills');
+    if(!container) return;
+    var b=document.createElement('button');
+    b.type='button';
+    b.className='btn-category-filter active';
+    b.dataset.cat='all';
+    b.textContent='All Buyers';
+    b.onclick=function(){ triggerMarketMatch('all'); };
+    container.appendChild(b);
+  }
+  function updateOverviewProductLabels(settings){}
+  renderMarketCategoryPills({});
+  updateOverviewProductLabels({});
+})();
+</script>
+
+
 
               <div style="display:flex; gap:8px; align-items:center;">
                 <input type="text" id="market-matcher-custom-input" class="clay-input" placeholder="Scan custom target (e.g. Figma, Palantir)..." style="width:260px; height:34px; font-size:12px;" onkeypress="if(event.key==='Enter') scanCustomCompanyDemand()">
@@ -2817,15 +2832,15 @@ HTML_PAGE = """<!DOCTYPE html>
               </div>
               <div class="clay-card-preview" style="font-size:12px;">
                 <div style="display:flex; justify-content:space-between; margin-bottom:6px;">
-                  <span style="font-weight:600;">To: Sundar Pichai &lt;sundar@google.com&gt;</span>
+                  <span style="font-weight:600;">To: [Prospect] &lt;sales@example.com&gt;</span>
                   <span style="font-family:var(--font-mono); color:#22c55e; font-weight:600;">Touch #1 Ready</span>
                 </div>
                 <div style="background:var(--color-surface-soft); color:var(--color-ink); padding:8px; border-radius:6px; margin-bottom:10px; font-style:italic;">
-                  "Noticed Google's recent Gemini milestone. We built SalesPilot AI to automate pipeline..."
+                  "Noticed your recent milestone. We built SalesPilot AI to automate pipeline..."
                 </div>
                 <div style="display:flex; gap:8px;">
-                  <a href="mailto:sundar@google.com?subject=GTM%20Partnership" class="btn-primary" style="padding:6px 12px; font-size:11px; text-decoration:none;">✉ Open Mail Client</a>
-                  <a href="https://mail.google.com/mail/?view=cm&fs=1&to=sundar@google.com&su=GTM%20Partnership" target="_blank" class="btn-secondary" style="padding:6px 12px; font-size:11px; text-decoration:none;">⚡ Gmail Compose</a>
+                  <a href="mailto:sales@example.com?subject=GTM%20Partnership" class="btn-primary" style="padding:6px 12px; font-size:11px; text-decoration:none;">✉ Open Mail Client</a>
+                  <a href="https://mail.google.com/mail/?view=cm&fs=1&to=sales@example.com&su=GTM%20Partnership" target="_blank" class="btn-secondary" style="padding:6px 12px; font-size:11px; text-decoration:none;">⚡ Gmail Compose</a>
                 </div>
               </div>
               <button class="clay-card-cta btn-card-white" onclick="switchTab('detail')">
@@ -4000,7 +4015,7 @@ HTML_PAGE = """<!DOCTYPE html>
               </button>`
           : (isRejected
             ? `<button class="btn-secondary" disabled style="padding:7px 14px; font-size:12px; opacity:0.6; cursor:not-allowed;">
-                <span>Rejected — No Draft</span>
+                <span>Rejected (Outside ICP)</span>
               </button>`
             : `<button class="btn-secondary" onclick="launchMatchedProspect(${idx}, this)" style="padding:7px 14px; font-size:12px;">
                 <span>Hold in Manual Review</span>
@@ -5225,18 +5240,52 @@ HTML_PAGE = """<!DOCTYPE html>
       });
     }
 
+    let activePipelineStatusFilter = 'ALL';
+
+    function setPipelineStatusFilter(status) {
+      activePipelineStatusFilter = status || 'ALL';
+      document.querySelectorAll('#pipeline-status-pills .status-filter-pill').forEach(btn => {
+        btn.classList.toggle('active', btn.getAttribute('data-status') === activePipelineStatusFilter);
+      });
+      filterLeadCards();
+    }
+
     function filterLeadCards() {
       const q = document.getElementById('lead-search-filter').value.toLowerCase().trim();
-      if (!q) {
-        renderLeadGrid(allLoadedLeads);
-        return;
-      }
-      const filtered = allLoadedLeads.filter(l => 
-        (l.name && l.name.toLowerCase().includes(q)) ||
-        (l.company && l.company.toLowerCase().includes(q)) ||
-        (l.role && l.role.toLowerCase().includes(q))
-      );
+      const filtered = allLoadedLeads.filter(l => {
+        if (activePipelineStatusFilter !== 'ALL' && String(l.status || '').toUpperCase() !== activePipelineStatusFilter) {
+          return false;
+        }
+        if (!q) return true;
+        return (
+          (l.name && l.name.toLowerCase().includes(q)) ||
+          (l.company && l.company.toLowerCase().includes(q)) ||
+          (l.role && l.role.toLowerCase().includes(q))
+        );
+      });
       renderLeadGrid(filtered);
+    }
+
+    async function saveLeadEmail(leadId, touchId) {
+      const inp = document.getElementById('lead-email-input-' + touchId);
+      const email = inp ? inp.value.trim() : '';
+      try {
+        const res = await fetch('/api/lead-email', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lead_id: leadId, email })
+        });
+        const data = await res.json();
+        if (!res.ok || data.status !== 'ok') {
+          throw new Error(data.error || 'Could not update email');
+        }
+        SoundFX.playSuccess();
+        showToast(email ? `Saved email: ${email}` : 'Cleared email');
+        await loadLeads();
+        await selectLead(leadId);
+      } catch (err) {
+        showToast('Email error: ' + err.message);
+      }
     }
 
     async function selectLead(id) {
@@ -5970,6 +6019,16 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(HTML_PAGE.encode("utf-8"))
             return
 
+        if path == "/health":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.wfile.write(b'{"status":"ok"}')
+            return
+
         try:
             if path == "/api/status":
                 info = ollama.get_provider_info()
@@ -6019,6 +6078,9 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                     return
                 lead_id = int(raw_id)
                 lead = db.get_lead(lead_id)
+                if not lead:
+                    self.send_json({"status": "error", "error": "Lead not found"}, status=404)
+                    return
                 touches = db.get_touches_for_lead(lead_id)
                 replies = db.get_replies_for_lead(lead_id)
                 self.send_json({"lead": lead, "touches": touches, "replies": replies})
@@ -6113,6 +6175,9 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                 length = max(0, int(self.headers.get("Content-Length", 0)))
             except Exception:
                 length = 0
+            if length > 1024 * 1024:
+                self.send_json({"status": "error", "error": "Request body too large."}, status=413)
+                return
             body = self.rfile.read(length) if length > 0 else b"{}"
             try:
                 payload = json.loads(body.decode("utf-8"))
@@ -6122,6 +6187,26 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/settings":
                 if not isinstance(payload, dict):
                     self.send_json({"status": "error", "error": "Invalid JSON settings payload."}, status=400)
+                    return
+                if "calendly_link" in payload and str(payload.get("calendly_link") or "").strip():
+                    cal = str(payload.get("calendly_link")).strip()
+                    if not (cal.startswith("http://") or cal.startswith("https://") or cal.startswith("mailto:")):
+                        self.send_json({"status": "error", "error": "calendly_link must be http/https/mailto."}, status=400)
+                        return
+                if "min_fit_score" in payload:
+                    try:
+                        mfs = int(str(payload.get("min_fit_score")).strip())
+                        if mfs < 0 or mfs > 100:
+                            raise ValueError
+                    except Exception:
+                        self.send_json({"status": "error", "error": "min_fit_score must be 0-100."}, status=400)
+                        return
+                if "llm_provider" in payload and str(payload.get("llm_provider") or "").strip():
+                    if str(payload.get("llm_provider")).strip() not in {"auto","nvidia","gemini","freellmapi","ollama"}:
+                        self.send_json({"status": "error", "error": "Unsupported llm_provider."}, status=400)
+                        return
+                if "product_features" in payload and not isinstance(payload.get("product_features"), list):
+                    self.send_json({"status": "error", "error": "product_features must be a list."}, status=400)
                     return
                 db.save_product_settings(payload)
                 ollama.configure_keys(
@@ -6245,7 +6330,11 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             elif path == "/api/approve-touch":
-                touch_id = int(payload.get("touch_id", 0))
+                try:
+                    touch_id = int(payload.get("touch_id", 0))
+                except Exception:
+                    self.send_json({"status": "error", "error": "Invalid touch_id"}, status=400)
+                    return
                 if touch_id <= 0:
                     self.send_json({"status": "error", "error": "Invalid touch_id"}, status=400)
                     return
@@ -6313,6 +6402,9 @@ class AgentWebHandler(http.server.BaseHTTPRequestHandler):
 
             elif path == "/api/chat":
                 msg = payload.get("message", "").strip()
+                if not msg:
+                    self.send_json({"reply": "Send 'discover' to start product-driven prospecting, or 'Research [name] at [company], [role]' to add a lead."})
+                    return
                 parsed = parse_user_command(msg)
 
                 if parsed["type"] == "autonomous_discovery":

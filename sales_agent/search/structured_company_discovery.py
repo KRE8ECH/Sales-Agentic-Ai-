@@ -362,6 +362,7 @@ class StructuredCompanyDiscoveryProvider:
         """GET JSON with timeout, throttle, and bounded retries. Returns None on failure."""
         last_error: Optional[str] = None
         effective_read_timeout = read_timeout if read_timeout is not None else self.read_timeout
+        active_deadline = getattr(self, "_active_deadline", None)
         socket_timeout = (self.connect_timeout, effective_read_timeout)
         # Best-effort wall-clock guard around the socket timeout. requests' timeout is
         # enforced by the socket layer, but a stalled TLS/proxy read can occasionally
@@ -371,7 +372,18 @@ class StructuredCompanyDiscoveryProvider:
             float(effective_read_timeout or self.connect_timeout),
         ) + 1.0
         for attempt in range((_MAX_RETRIES if attempts is None else attempts) + 1):
+            if active_deadline is not None:
+                remaining = active_deadline - time.monotonic()
+                if remaining <= 0.05:
+                    last_error = "run deadline reached"
+                    break
+                effective_read_timeout = min(effective_read_timeout, max(0.2, remaining - 0.05))
+                socket_timeout = (min(self.connect_timeout, max(0.2, remaining - 0.05)), effective_read_timeout)
+                hard_deadline = min(hard_deadline, max(0.1, remaining))
             self._throttle()
+            if active_deadline is not None and time.monotonic() >= active_deadline:
+                last_error = "run deadline reached"
+                break
             self._requests_made += 1
             if stats is not None:
                 stats["requests"] = int(stats.get("requests", 0)) + 1
@@ -1101,6 +1113,33 @@ class StructuredCompanyDiscoveryProvider:
             )
 
         collected: Dict[str, Dict[str, Any]] = {}
+        previous_deadline = getattr(self, "_active_deadline", None)
+        self._active_deadline = deadline
+        try:
+            return self._discover_with_deadline(
+                product_profile, industries, geographies, excluded, industry_terms,
+                country_qids, country_names, diagnostics, limitations, collected,
+                started, limit, deadline,
+            )
+        finally:
+            self._active_deadline = previous_deadline
+
+    def _discover_with_deadline(
+        self,
+        product_profile: Dict[str, Any],
+        industries: List[str],
+        geographies: List[str],
+        excluded: List[str],
+        industry_terms: List[str],
+        country_qids: List[str],
+        country_names: List[str],
+        diagnostics: Dict[str, Any],
+        limitations: List[str],
+        collected: Dict[str, Dict[str, Any]],
+        started: float,
+        limit: Optional[int],
+        deadline: Optional[float],
+    ) -> Dict[str, Any]:
         for source_name, runner in (
             (
                 "wikidata_sparql",

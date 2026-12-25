@@ -5,10 +5,21 @@ services:
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: python main.py --web
+    healthCheckPath: /health
     envVars:
+      - key: LLM_PROVIDER
+        value: auto
       - key: NVIDIA_API_KEY
         sync: false
+      - key: NVIDIA_MODEL
+        value: nvidia/nemotron-3.5-lightning-30b-a3b
       - key: GEMINI_API_KEY
         sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.8-flash
+      - key: FREELLMAPI_API_KEY
+        sync: false
+      - key: DB_PATH
+        value: outreach_pipeline.db
       - key: PORT
         generateValue: false

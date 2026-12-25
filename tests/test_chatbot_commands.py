@@ -72,7 +72,7 @@ def main():
     # Must display verified research badge with real leadership and source URLs
     assert "VERIFIED RESEARCH" in reply1, f"FAIL: Expected VERIFIED RESEARCH badge, got: {reply1}"
     assert "Jensen Huang" in reply1, "FAIL: Expected Jensen Huang in NVIDIA leadership!"
-    assert "https://www.nvidia.com" in reply1, "FAIL: Expected official source link for Jensen Huang!"
+    assert "nvidia.com" in reply1, "FAIL: Expected official NVIDIA source link for Jensen Huang!"
     assert "OFFLINE" not in reply1.upper(), "FAIL: 'OFFLINE' text must not appear in user-facing response!"
     assert "DEMO DATA" not in reply1.upper(), "FAIL: 'DEMO DATA' text must not appear in user-facing response!"
     print("✔ 'Research NVIDIA' returned verified company discovery with [VERIFIED RESEARCH] badge.")

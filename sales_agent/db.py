@@ -448,6 +448,7 @@ class Database:
                     ("excluded_companies", ""),
                     ("relevant_keywords", ""),
                     ("min_fit_score", "60"),
+                    ("gemini_model", "gemini-3.8-flash"),
                 ]
                 cursor.executemany("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", defaults)
 
@@ -480,6 +481,7 @@ class Database:
                 "excluded_companies": "",
                 "relevant_keywords": "",
                 "min_fit_score": "60",
+                "gemini_model": "gemini-3.8-flash",
             }
             for k, v in raw_db.items():
                 settings[k] = v
@@ -492,6 +494,8 @@ class Database:
                 settings["min_fit_score"] = str(max(0, min(100, int(str(settings.get("min_fit_score", "60")).strip() or 60))))
             except Exception:
                 settings["min_fit_score"] = "60"
+            if str(settings.get("gemini_model") or "").strip() == "gemini-2.0-flash":
+                settings["gemini_model"] = "gemini-3.8-flash"
 
             raw_feats = raw_db.get("product_features") if "product_features" in raw_db else None
             cleaned_feats, _, _ = sanitize_product_features(
@@ -1393,6 +1397,139 @@ class Database:
             diag = meta.get("diagnostics")
             return dict(diag) if isinstance(diag, dict) else {}
         return {}
+
+    def get_analytics_summary(self) -> Dict[str, Any]:
+        """Compute accurate pipeline, funnel, status, and discovery analytics across all SQLite rows without N+1 queries."""
+        leads = self.list_leads()
+        count = len(leads)
+        settings = self.get_product_settings()
+        active_prod_name = (settings.get("product_name") or "Configured Product").strip()
+
+        touches_by_lead: Dict[int, List[Dict[str, Any]]] = {}
+        replies_by_lead: Dict[int, List[Dict[str, Any]]] = {}
+        all_touches_count = 0
+        sent_count = 0
+        awaiting_count = 0
+        reply_count = 0
+        discovery_runs_count = 0
+        latest_run = None
+
+        with self.get_connection() as conn:
+            cur = conn.cursor()
+            for row in cur.execute("SELECT id, lead_id, touch_number, channel, status, sent_at FROM touches ORDER BY touch_number ASC, id ASC"):
+                d = dict(row)
+                all_touches_count += 1
+                if d.get("status") == "SENT":
+                    sent_count += 1
+                elif d.get("status") == "AWAITING_APPROVAL":
+                    awaiting_count += 1
+                touches_by_lead.setdefault(int(d["lead_id"]), []).append(d)
+
+            for row in cur.execute("SELECT id, lead_id, classification, sentiment, received_at FROM replies ORDER BY id ASC"):
+                d = dict(row)
+                reply_count += 1
+                replies_by_lead.setdefault(int(d["lead_id"]), []).append(d)
+
+            discovery_runs_count = cur.execute("SELECT COUNT(*) FROM discovery_runs").fetchone()[0]
+            lr = cur.execute("SELECT * FROM discovery_runs ORDER BY rowid DESC LIMIT 1").fetchone()
+            if lr:
+                latest_run = self._hydrate_discovery_run(lr)
+
+        status_counts: Dict[str, int] = {}
+        feature_counts: Dict[str, int] = {}
+        drafted_lead_count = 0
+        sent_lead_count = 0
+        replied_lead_count = 0
+        escalated_count = 0
+        stream_rows: List[Dict[str, Any]] = []
+
+        for l in leads:
+            lid = int(l["id"])
+            st = str(l.get("status") or "NEW").upper()
+            status_counts[st] = status_counts.get(st, 0) + 1
+            if st in ("ESCALATED", "WON"):
+                escalated_count += 1
+
+            l_touches = touches_by_lead.get(lid, [])
+            l_replies = replies_by_lead.get(lid, [])
+            if l_touches:
+                drafted_lead_count += 1
+            if any(t.get("status") == "SENT" for t in l_touches) or st in ("IN_SEQUENCE", "ESCALATED", "WON", "PAUSED", "COMPLETED"):
+                sent_lead_count += 1
+            if l_replies:
+                replied_lead_count += 1
+
+            dossier = l.get("research_dossier") if isinstance(l.get("research_dossier"), dict) else {}
+            ff = dossier.get("feature_fit") if isinstance(dossier.get("feature_fit"), dict) else {}
+            matched_feat = ff.get("matched_feature") if isinstance(ff.get("matched_feature"), dict) else {}
+            feature_name = str(ff.get("feature") or ff.get("name") or matched_feat.get("name") or "").strip()
+            if feature_name:
+                feature_counts[feature_name] = feature_counts.get(feature_name, 0) + 1
+
+            raw_fit = ff.get("fit_score")
+            if raw_fit is None:
+                raw_fit = dossier.get("fit_score")
+            if raw_fit is None:
+                raw_fit = l.get("fit_score")
+            try:
+                fit_pct = f"{int(round(float(raw_fit)))}%" if raw_fit is not None and str(raw_fit).strip() != "" else "—"
+            except Exception:
+                fit_pct = "—"
+
+            if len(stream_rows) < 25:
+                latest_touch = l_touches[-1] if l_touches else None
+                touch_status = latest_touch.get("status", "NONE") if latest_touch else "NONE"
+                latest_reply = l_replies[-1] if l_replies else None
+                reply_class = latest_reply.get("classification", "") if latest_reply else ""
+                stream_rows.append({
+                    "lead_id": lid,
+                    "name": l.get("name", ""),
+                    "role": l.get("role", ""),
+                    "company": l.get("company", ""),
+                    "feature": feature_name or active_prod_name,
+                    "fit": fit_pct,
+                    "cadence": f"Touch #{max(int(l.get('current_touch') or 0), len(l_touches))} / 4",
+                    "touch_status": touch_status,
+                    "lead_status": st,
+                    "reply_status": reply_class or ("PENDING_REPLY" if touch_status == "SENT" else "DRAFT_HOLD"),
+                })
+
+        reply_rate = f"{round((reply_count / sent_count) * 100, 1)}%" if sent_count > 0 else "0.0%"
+        conversion_rate = f"{round((escalated_count / count) * 100, 1)}%" if count > 0 else "0.0%"
+
+        feature_attribution = [
+            {"name": k, "leads_count": v}
+            for k, v in sorted(feature_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+        ]
+
+        return {
+            "total_leads": count,
+            "total_touches": all_touches_count,
+            "sent_count": sent_count,
+            "awaiting_count": awaiting_count,
+            "reply_count": reply_count,
+            "escalated_count": escalated_count,
+            "researched_lead_count": count,
+            "drafted_lead_count": drafted_lead_count,
+            "sent_lead_count": sent_lead_count,
+            "replied_lead_count": replied_lead_count,
+            "reply_rate": reply_rate,
+            "conversion_rate": conversion_rate,
+            "status_counts": status_counts,
+            "feature_attribution": feature_attribution,
+            "discovery_runs_count": discovery_runs_count,
+            "latest_discovery_run": {
+                "run_id": latest_run.get("run_id"),
+                "status": latest_run.get("status"),
+                "qualified_added": latest_run.get("qualified_added", 0),
+                "manual_review_count": latest_run.get("manual_review_count", 0),
+                "rejected_count": latest_run.get("rejected_count", 0),
+                "unique_companies_discovered": latest_run.get("unique_companies_discovered", 0),
+            } if latest_run else None,
+            "stream_rows": stream_rows,
+            "lead_count": count,
+        }
+
 
     # Demo lead creation
     def create_demo_lead(self, demo_type: str = "founder") -> int:

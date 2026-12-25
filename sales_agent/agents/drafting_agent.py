@@ -192,17 +192,53 @@ Provide your response as a valid JSON object with these exact keys:
         else:
             pitch_intro = f"At {company_name}, we built {product_name} to {cap_clause}."
 
-        fallback_draft = {
-            "subject": f"Introduction regarding {lead_comp}" if channel == "email" else "",
-            "content": (
+        safe_cal = calendly_link if calendly_link.startswith(("http://", "https://")) else ""
+        cal_line = f" You can also grab a time here: {safe_cal}" if safe_cal else ""
+
+        if touch_number == 2 and channel == "linkedin":
+            fallback_subject = ""
+            fallback_body = (
+                f"Hi {lead_name}, {opening} "
+                f"At {company_name}, {product_name} helps teams {cap_clause}. "
+                f"Happy to share a short note if relevant to your work at {lead_comp}.\n\n"
+                f"— {sender_name}, {company_name}"
+            )
+            fallback_cta = "Open to connecting on LinkedIn"
+        elif touch_number == 3:
+            fallback_subject = f"How {product_name} supports {lead_comp}" if channel == "email" else ""
+            fallback_body = (
+                f"Hi {lead_name},\n\n"
+                f"Following up on my earlier note. {pitch_intro}\n\n"
+                f"{f'Teams typically focus on solving {problems_solved}. ' if problems_solved else ''}"
+                f"I'd be glad to walk through how this could apply to {lead_comp}'s workflow in 10 minutes.{cal_line}\n\n"
+                f"Best regards,\n{sender_name}\n{company_name}"
+            )
+            fallback_cta = "10-minute workflow walkthrough"
+        elif touch_number >= 4:
+            fallback_subject = f"Closing the loop — {product_name}" if channel == "email" else ""
+            fallback_body = (
+                f"Hi {lead_name},\n\n"
+                f"I'll keep this brief and close the loop for now. If {product_name} from {company_name} "
+                f"becomes relevant to {lead_comp} down the road, feel free to reply anytime.{cal_line}\n\n"
+                f"Wishing you and the {lead_comp} team all the best,\n{sender_name}\n{company_name}"
+            )
+            fallback_cta = "Open door whenever timing fits"
+        else:
+            fallback_subject = f"Introduction regarding {lead_comp}" if channel == "email" else ""
+            fallback_body = (
                 f"Hi {lead_name},\n\n"
                 f"{opening}\n\n"
                 f"{pitch_intro}\n\n"
-                f"Would you be open to a brief 10-minute introductory conversation this week?\n\n"
+                f"Would you be open to a brief 10-minute introductory conversation this week?{cal_line}\n\n"
                 f"Best regards,\n{sender_name}\n{company_name}"
-            ),
+            )
+            fallback_cta = "10-minute introductory conversation this week"
+
+        fallback_draft = {
+            "subject": fallback_subject,
+            "content": fallback_body,
             "researched_evidence_used": evidence_used,
-            "call_to_action": "10-minute introductory conversation this week",
+            "call_to_action": fallback_cta,
         }
 
         try:
@@ -217,7 +253,13 @@ Provide your response as a valid JSON object with these exact keys:
             draft_res["subject"] = subj if channel == "email" else ""
             # Validate quality, completeness, and evidence compliance; replace with verified fallback if flawed
             check = validate_outreach_draft(draft_res["subject"], draft_res["content"], lead, dossier, settings)
-            if not check["is_valid"] or (sender_name and sender_name not in draft_res["content"]) or (company_name and company_name not in draft_res["content"]):
+            missing_product = bool(product_name and product_name.lower() not in draft_res["content"].lower())
+            if (
+                not check["is_valid"]
+                or missing_product
+                or (sender_name and sender_name not in draft_res["content"])
+                or (company_name and company_name not in draft_res["content"])
+            ):
                 draft_res = fallback_draft
                 check = validate_outreach_draft(draft_res["subject"], draft_res["content"], lead, dossier, settings)
         except Exception:

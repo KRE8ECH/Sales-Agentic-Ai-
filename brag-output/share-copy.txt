@@ -4,34 +4,29 @@ SALESAGENTIC AI - LAUNCH SHARE COPY
 
 --- [1. X / TWITTER THREAD] ---
 
-Most cold outreach gets a 3% reply rate.
+Most cold outreach fails before it starts.
 
-Why? Because teams blast identical generic pitches to 5,000 leads, hoping something sticks.
+Teams blast identical generic pitches to thousands of contacts—or let unconstrained LLMs hallucinate stats and fake company updates.
 
-Today we're launching SalesAgentic AI: Autonomous sales engineering that matches the exact feature each company needs in real-time.
+Today we're sharing SalesAgentic AI: autonomous B2B sales research that verifies real buyers, drafts grounded outreach, and waits for human approval.
 
 Here is how it works 🧵👇
 
-1/ Factual Real-Time Recon (DuckDuckGo RAG):
-No made-up numbers or fake statistics. SalesAgentic AI scrapes official announcements, SEC news, and verified executive leadership with clickable citations.
+1/ Source-Cited Web Recon (RAG):
+No made-up metrics or fabricated leads. SalesAgentic AI searches live web sources, fetches public pages safely, and preserves original clickable citations. Unverified prospects go to Manual Review—never silently marked qualified.
 
-2/ Dynamic Feature-Fit Matching:
-A single product has multiple features.
-• NVIDIA gets pitched Autonomous RAG Recon (Blackwell AI trigger)
-• Microsoft gets pitched Multi-Touch Cadence Sequencer (Enterprise Azure trigger)
-• Slack gets pitched 1-Click Direct Gmail Dispatch
+2/ Product-Driven Buyer Matching:
+Configure your product, ICP, target industries, geography, buyer roles, and capability pillars once. Agents score company and buyer fit dynamically with explicit qualification and rejection reasons.
 
-Leading with their specific pain point boosts replies up to 3.4x.
+3/ Mandatory Human Approval & 1-Click Dispatch:
+Every touchpoint stays in Awaiting Approval until pre-approval safety checks pass and a human authorizes it. Open approved drafts straight in Gmail or your mail client.
 
-3/ Human Authorization & 1-Click Gmail Dispatch:
-Every touchpoint is held in Draft review. Reps preview the grounded facts and dispatch directly into Gmail with 1 click.
+4/ Live SQLite Pipeline & Audit Trail:
+Track conversion funnels, status breakdowns, adaptive reply routing (Interested / Objection / Out-of-Office / Not Interested), and decision logs in one dashboard.
 
-4/ Real-Time Outbound Analytics:
-Track conversion funnels, open rates (64.8%), reply rates (28.4%), and feature attribution in a single Clay-inspired command dashboard.
+Built with Python, SQLite, live web RAG, and multi-provider LLM orchestration (NVIDIA NIM, Gemini, FreeLLMAPI, Ollama).
 
-Built with Python, SQLite, and pure-Python DuckDuckGo RAG. Zero hallucinations.
-
-Try it out or star the repo on GitHub:
+Check out the repo on GitHub:
 👉 https://github.com/KRE8ECH/Sales-Agentic-Ai-
 
 #AI #B2B #SalesEngineering #GTM #OpenSource
@@ -39,46 +34,34 @@ Try it out or star the repo on GitHub:
 
 --- [2. LINKEDIN POST] ---
 
-97% of cold emails are ignored. Not because outbound is dead, but because generic, ungrounded messaging is dead.
+Generic, ungrounded AI cold outreach is easy to spot—and easy to ignore.
 
-When an AI drafts an email that says "We noticed your company is growing fast and can help you save 10 hours a week with 99% uptime," executives immediately hit delete.
+When an automated tool fabricates metrics or claims it noticed growth with no real evidence, buyers delete it immediately.
 
-We built SalesAgentic AI to solve this with two core innovations:
+We built SalesAgentic AI around strict verification and human-in-the-loop control:
 
-1. Live DuckDuckGo RAG Reconnaissance:
-Instead of static databases from 2022, SalesAgentic AI executes live, grounded corporate research. It identifies official decision-makers (Jensen Huang at NVIDIA, Satya Nadella at Microsoft) and extracts their latest announcements.
+1. Live Web RAG & Verification:
+SalesAgentic AI searches live web sources, fetches public pages safely, and verifies company websites and executive roles against original source URLs. Missing, stale, conflicting, or mismatched records are flagged or routed to Manual Review rather than qualified.
 
-2. Feature-to-Company Intelligence:
-Your product isn't a monolith. Different companies need different capabilities. SalesAgentic AI evaluates target companies against your product profile and pitches the exact feature that addresses their current priority.
-Result: A +3.4x lift in executive reply rates compared to generic outbound.
+2. Dynamic Product & ICP Matching:
+Instead of static lead lists, you enter your product description, ICP, target industries, buyer roles, and capability pillars. The discovery engine evaluates real companies against your criteria and records transparent qualification or rejection reasons.
 
-3. 1-Click Human-in-the-Loop Dispatch:
-Reps retain 100% control. Every touch is reviewed and dispatched directly via Gmail with single-touch confirmation.
+3. Mandatory Human Approval Before Dispatch:
+Every multi-touch sequence stays held in Awaiting Approval until safety checks pass and a human signs off—then launches directly in Gmail or your default mail client.
 
-Check out our full open-source launch and demo on GitHub:
+Explore the codebase on GitHub:
 https://github.com/KRE8ECH/Sales-Agentic-Ai-
 
-What's your biggest pet peeve with automated outbound? Let me know in the comments.
+How do you keep AI-assisted outbound grounded and trustworthy?
 
 
---- [3. PRODUCT HUNT LAUNCH] ---
+--- [3. LAUNCH BLURB] ---
 
 Tagline:
-Autonomous Sales Engineering & Outbound GTM Grounded in Live RAG
+Autonomous B2B sales research that verifies real buyers, drafts grounded outreach, and waits for human approval.
 
 Short Description:
-SalesAgentic AI researches enterprise targets in real-time with DuckDuckGo RAG, matches the exact product feature that solves their recent news, and crafts personalized multi-touch sequences for 1-click direct Gmail dispatch.
+SalesAgentic AI discovers B2B companies from live web sources, verifies decision-makers against original URLs, scores buyer fit against your ICP, drafts grounded multi-touch sequences, and enforces mandatory human approval before dispatch.
 
-Maker Comment:
-Hey Product Hunt community! 👋
-
-We built SalesAgentic AI because we were frustrated with LLM outbound tools that hallucinate statistics, claim fake ROI numbers, and send the exact same email to 5,000 different people.
-
-SalesAgentic AI introduces:
-• Real-time DuckDuckGo RAG corporate reconnaissance with zero dynamic store dependencies.
-• Anti-hallucination policy: Strictly forbids invented statistics or metrics.
-• Feature-to-company intelligence: Matches company news to the specific product capability they actually care about today.
-• 1-Click Gmail dispatch: Review drafted sequences with human authorization.
-• Complete Outbound & Email Analytics: Monitor open rates, reply rates, and feature attribution matrices.
-
-We'd love your feedback, bug reports, and feature requests!
+Maker Note:
+We built SalesAgentic AI to eliminate fabricated leads, hallucinated statistics, and unreviewed auto-sending in AI outbound workflows. Every claim is tied to a source URL (or falls back to a clean neutral introduction), every qualification decision logs explicit reasoning in SQLite, and every message waits for human approval before dispatch.

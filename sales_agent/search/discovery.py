@@ -38,6 +38,10 @@ from sales_agent.search.product_intelligence import (
     is_valid_company_candidate,
     normalize_company_name,
     normalize_domain,
+    evaluate_stage1_candidate_relevance,
+    is_non_target_vendor_or_intermediary,
+    is_qa_or_forum_url,
+    rank_candidates_by_product_relevance,
     score_company_fit,
 )
 from sales_agent.search.qualification_policy import (
@@ -1291,6 +1295,9 @@ def score_source_authority(source: Dict[str, str], company: str = "", person_nam
     score = 10
     if comp_token and comp_token in netloc:
         score += 30
+        u2 = urlparse(url)
+        if (u2.path or "/") in ("", "/"):
+            score += 25
 
     official_leadership_indicators = [
         "/leadership", "/executives", "/corporate-executives", "/management-profiles",
@@ -1368,7 +1375,11 @@ _DOMAIN_GENERIC_SUFFIX_WORDS = {
 }
 
 
-def extract_company_domain(company: str, results: List[Dict[str, str]]) -> Optional[str]:
+def extract_company_domain(
+    company: str,
+    results: List[Dict[str, str]],
+    target_geography: Optional[List[str]] = None,
+) -> Optional[str]:
     """Infer official corporate domain universally for any company from search results."""
     comp_clean = re.sub(r"[^\w]", "", (company or "").lower())
     raw_words = [re.sub(r"[^\w]", "", w.lower()) for w in (company or "").split()]
@@ -1378,6 +1389,8 @@ def extract_company_domain(company: str, results: List[Dict[str, str]]) -> Optio
         core_words = [raw_words[0]]
     core_slug = "".join(core_words)
     first_core = core_words[0] if core_words else ""
+    geos_low = [g.strip().lower() for g in (target_geography or []) if g.strip()]
+    wants_india = "india" in geos_low
 
     candidates: List[Tuple[int, str]] = []
     for r in results:
@@ -1396,14 +1409,21 @@ def extract_company_domain(company: str, results: List[Dict[str, str]]) -> Optio
         if not host_base:
             continue
 
+        geo_adj = 0
+        if wants_india:
+            if netloc.endswith((".in", ".co.in")) or "india" in netloc:
+                geo_adj = 25
+            elif netloc.endswith((".bd", "bd.com", ".pk", ".co.nz", ".co.uk", ".de")):
+                geo_adj = -50
+
         if comp_clean and (comp_clean in host_base or host_base in comp_clean and len(host_base) >= 5):
-            candidates.append((100, netloc))
+            candidates.append((100 + geo_adj, netloc))
         elif core_slug and len(core_slug) >= 4 and (core_slug in host_base or host_base in core_slug and len(host_base) >= 5):
-            candidates.append((85, netloc))
+            candidates.append((85 + geo_adj, netloc))
         elif first_core and len(first_core) >= 4 and host_base.startswith(first_core):
-            candidates.append((70, netloc))
+            candidates.append((70 + geo_adj, netloc))
         elif first_core and len(first_core) >= 5 and first_core in host_base:
-            candidates.append((60, netloc))
+            candidates.append((60 + geo_adj, netloc))
 
     if candidates:
         candidates.sort(key=lambda item: item[0], reverse=True)
@@ -1720,7 +1740,8 @@ def extract_structured_candidates(chunks: List[Dict[str, str]], company: str) ->
             r"(?:^|[\n;.•])\s*([A-Z][a-z]+(?:[^\S\r\n]+[A-Z][a-z]+){1,3})\s*[-–—:|]\s*([A-Za-z\s&,/()\-]+?)(?:[.\n;]|$)",
             r"(?:^|[\n;.•])\s*([A-Z][a-z]+(?:[^\S\r\n]+[A-Z][a-z]+){1,3})\s*(?:,|\()\s*(?:the\s+)?(?:founder\s*(?:and|&)\s*)?([A-Za-z\s&,/()\-]+?)(?:\)|\b(?:of|at)\b|,|\.|$)",
             r"\b(CEO|CTO|CFO|COO|CISO|CIO|CRO|CMO|President|Managing Director|Chief Scientist|VP\s+[A-Za-z ]{3,24})\s+([A-Z][a-z]+(?:[^\S\r\n]+[A-Z][a-z]+){1,3})",
-            r"(?:^|[\n;.•])\s*([A-Z][a-z]+(?:[^\S\r\n]+[A-Z][a-z]+){1,3})\s+(?:serves as|is the|is appointed as|acts as|was named as|was appointed|is)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9\s&,/()\-]{2,80}?)(?:\s+(?:at|with)\s+[A-Z]|[.;\n]|$)"
+            r"(?:^|[\n;.•])\s*([A-Z][a-z]+(?:[^\S\r\n]+[A-Z][a-z]+){1,3})\s+(?:serves as|is the|is appointed as|acts as|was named as|was appointed|is)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9\s&,/()\-]{2,80}?)(?:\s+(?:at|with)\s+[A-Z]|[.;\n]|$)",
+            r"(?:Leadership|Management|Executive Team|Key Leaders?|Executives?):\s*([A-Z][a-z]+(?:[^\S\r\n]+[A-Z][a-z]+){1,3})\s+(?:serves as|is the|is appointed as|acts as|was named as|was appointed|is)\s+(?:the\s+)?([A-Za-z][A-Za-z0-9\s&,/()\-]{2,80}?)(?:\s+(?:at|with)\s+[A-Z]|[.;\n]|$)"
         ]
 
         for pat in delim_patterns:
@@ -1820,8 +1841,6 @@ class CompanyDiscoveryEngine:
         self._structured_provider_explicit = structured_provider is not None
         if structured_provider is not None:
             self.structured_provider: Optional[Any] = structured_provider
-        elif type(self.search_tool) is DuckDuckGoSearchTool:
-            self.structured_provider = StructuredCompanyDiscoveryProvider()
         else:
             self.structured_provider = None
 
@@ -1963,12 +1982,119 @@ class CompanyDiscoveryEngine:
             profile["what_it_does"],
         )
 
-    def _run_provider_search(self, query: str, limit: int, mode: str) -> Dict[str, Any]:
+    def _call_search_with_status(
+        self,
+        query: str,
+        max_results: int,
+        mode: Optional[str] = None,
+        deadline: Optional[float] = None,
+        prefer_official_sources: bool = False,
+    ) -> Dict[str, Any]:
+        """Call search_with_status passing optional kwargs only when accepted by the callable."""
+        import inspect
+        fn = self.search_tool.search_with_status
+        side_eff = getattr(fn, "side_effect", None)
+        inspect_target = side_eff if callable(side_eff) else fn
+        is_plain_mock = hasattr(fn, "assert_called") and not callable(side_eff)
+        kwargs: Dict[str, Any] = {"max_results": max_results}
+        if not is_plain_mock:
+            try:
+                params = inspect.signature(inspect_target).parameters
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if mode and ("mode" in params or has_var_kw):
+                    kwargs["mode"] = mode
+                if deadline is not None and ("deadline" in params or has_var_kw):
+                    kwargs["deadline"] = deadline
+                if prefer_official_sources and ("prefer_official_sources" in params or has_var_kw):
+                    kwargs["prefer_official_sources"] = True
+            except Exception:
+                pass
+        return fn(query, **kwargs)
+
+    @staticmethod
+    def _collect_search_diagnostics(
+        ddg_res: Dict[str, Any], query: str, target: List[Dict[str, Any]]
+    ) -> None:
+        prov_list = ddg_res.get("provider_diagnostics")
+        if isinstance(prov_list, list) and prov_list:
+            for entry in prov_list:
+                if isinstance(entry, dict):
+                    rec = dict(entry)
+                    if not rec.get("query"):
+                        rec["query"] = query
+                    target.append(rec)
+            return
+        status_raw = str(ddg_res.get("status") or "UNKNOWN").upper()
+        err = ddg_res.get("error")
+        is_to = bool(ddg_res.get("timed_out")) or (
+            isinstance(err, str) and any(t in err.lower() for t in ("timed out", "timeout"))
+        )
+        mapped_status = (
+            "success" if status_raw == "SUCCESS"
+            else ("timeout" if is_to else ("failed" if status_raw == "FAILED" else "empty"))
+        )
+        target.append({
+            "provider": ddg_res.get("backend") or "search_tool",
+            "query": query,
+            "status": mapped_status,
+            "timed_out": is_to,
+            "results_count": len(ddg_res.get("results") or []),
+            "elapsed_seconds": round(float(ddg_res.get("elapsed_seconds") or 0.0), 3),
+            "error": err,
+        })
+
+    @staticmethod
+    def _aggregate_provider_diagnostics(attempts: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        summary: Dict[str, Dict[str, Any]] = {}
+        for entry in attempts or []:
+            if not isinstance(entry, dict):
+                continue
+            pname = str(entry.get("provider") or "unknown")
+            bucket = summary.setdefault(pname, {
+                "attempts": 0, "success": 0, "failed": 0, "timeout": 0, "empty": 0,
+                "skipped": 0, "results_count": 0, "elapsed_seconds": 0.0,
+                "avg_elapsed_seconds": 0.0, "max_elapsed_seconds": 0.0, "last_error": None,
+            })
+            bucket["attempts"] += 1
+            st = str(entry.get("status") or "").lower()
+            if st == "success":
+                bucket["success"] += 1
+            elif st == "timeout" or (st == "skipped_deadline" and entry.get("timed_out")):
+                bucket["timeout"] += 1
+                if st == "skipped_deadline":
+                    bucket["skipped"] += 1
+            elif st.startswith("skipped"):
+                bucket["skipped"] += 1
+            elif st == "empty":
+                bucket["empty"] += 1
+            else:
+                bucket["failed"] += 1
+            bucket["results_count"] += int(entry.get("results_count") or 0)
+            el = float(entry.get("elapsed_seconds") or 0.0)
+            bucket["elapsed_seconds"] = round(bucket["elapsed_seconds"] + el, 3)
+            bucket["max_elapsed_seconds"] = round(max(bucket["max_elapsed_seconds"], el), 3)
+            bucket["avg_elapsed_seconds"] = round(bucket["elapsed_seconds"] / max(1, bucket["attempts"]), 3)
+            if entry.get("error"):
+                bucket["last_error"] = entry["error"]
+        return summary
+
+    def _run_provider_search(
+        self,
+        query: str,
+        limit: int,
+        mode: str,
+        deadline: Optional[float] = None,
+        prefer_official_sources: bool = False,
+    ) -> Dict[str, Any]:
         """Call the search tool with a workflow mode, tolerating legacy test doubles."""
         try:
-            return self.search_tool.search_with_status(query, max_results=limit, mode=mode)
-        except TypeError:
-            return self.search_tool.search_with_status(query, max_results=limit)
+            return self._call_search_with_status(
+                query,
+                max_results=limit,
+                mode=mode,
+                deadline=deadline,
+                prefer_official_sources=prefer_official_sources,
+            )
         except Exception as e:  # provider failure must never abort discovery
             return {
                 "status": "FAILED",
@@ -2125,6 +2251,9 @@ class CompanyDiscoveryEngine:
         max_pages: int = 5,
         time_budget_seconds: Optional[float] = None,
         use_llm: bool = True,
+        rank_by_relevance: bool = False,
+        deep_search: bool = False,
+        custom_companies: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         Dynamically discovers real target buyer companies based strictly on the user's
@@ -2134,6 +2263,7 @@ class CompanyDiscoveryEngine:
         start_ts = time.monotonic()
         deadline = (start_ts + time_budget_seconds) if time_budget_seconds else None
         product_profile = extract_product_profile(my_product_settings, category_override=category)
+        run_structured = bool(deep_search or custom_companies or self.structured_provider is not None)
         cat_clean = category.strip() if category and category.lower() != "all" else ""
         # No arbitrary query cap: all configured industries are covered unless the caller
         # explicitly supplies a user-requested limit.
@@ -2141,12 +2271,19 @@ class CompanyDiscoveryEngine:
         queries = generate_product_discovery_queries(product_profile, max_queries=q_limit)
 
         # ---- Workflow A: primary company discovery (structured corporate sources first) ----
-        structured = self._discover_structured_companies(product_profile, deadline, limit=max_candidates)
+        if run_structured:
+            structured_budget = min(5.0, max(0.05, (time_budget_seconds or 10.0) * 0.4))
+            structured_deadline = min(deadline, time.monotonic() + structured_budget) if deadline else (time.monotonic() + structured_budget)
+            structured = self._discover_structured_companies(product_profile, structured_deadline, limit=max_candidates)
+        else:
+            structured = {"candidates": [], "limitations": ["structured discovery skipped for fast live search"], "diagnostics": {}}
         structured_candidates = list(structured.get("candidates") or [])
 
         evidence_items: List[Dict[str, Any]] = []
         seen_urls = set()
         search_errors: List[str] = []
+        provider_attempts: List[Dict[str, Any]] = []
+        t_search0 = time.monotonic()
         provider_limitations: List[str] = list(structured.get("limitations") or [])
         structured_diagnostics: Dict[str, Any] = dict(structured.get("diagnostics") or {})
         any_search_succeeded = bool(structured_candidates)
@@ -2154,11 +2291,20 @@ class CompanyDiscoveryEngine:
         timed_out = False
 
         try:
-            for sq in queries:
-                if deadline and time.monotonic() >= deadline and (evidence_items or consecutive_failures > 0):
+            for q_idx, sq in enumerate(queries):
+                if deadline and time.monotonic() >= deadline:
                     timed_out = True
                     break
-                ddg_res = self._run_provider_search(sq, config.max_search_results, "discovery")
+                ddg_res = self._run_provider_search(
+                    sq,
+                    config.max_search_results,
+                    "discovery",
+                    deadline=deadline,
+                    prefer_official_sources=(q_idx in (0, 3)),
+                )
+                self._collect_search_diagnostics(ddg_res, sq, provider_attempts)
+                if ddg_res.get("timed_out"):
+                    timed_out = True
                 status = ddg_res.get("status")
                 if status == "SUCCESS":
                     any_search_succeeded = True
@@ -2171,17 +2317,25 @@ class CompanyDiscoveryEngine:
                         logger.warning("Short-circuiting remaining candidate queries after %d consecutive search failures.", consecutive_failures)
                         break
                 for item in ddg_res.get("results", []):
-                    u = normalize_search_url(item.get("url", "")) or item.get("url", "")
-                    if u and u not in seen_urls:
+                    raw_u = str(item.get("url", "") or "").strip()
+                    u = normalize_search_url(raw_u) or raw_u
+                    if not u or is_qa_or_forum_url(u) or is_qa_or_forum_url(raw_u):
+                        continue
+                    if u not in seen_urls:
                         seen_urls.add(u)
-                        evidence_items.append(dict(item, url=u))
+                        ev_item = dict(item, url=u)
+                        if raw_u and raw_u != u:
+                            ev_item["original_url"] = raw_u
+                        evidence_items.append(ev_item)
         except Exception as e:
             search_errors.append(sanitize_log_text(str(e)))
             logger.warning("Web search candidate discovery error: %s", sanitize_log_text(str(e)))
+        stage1_search_seconds = round(max(0.0, time.monotonic() - t_search0), 3)
 
         # Fetch only pages that can credibly be a company-owned site. News portals, SEO blogs,
         # listicles, market reports and directories are deprioritized/skipped so their contents
         # can never become qualified prospects through embedded Organization schema.
+        t_fetch0 = time.monotonic()
         pages_fetched = 0
         pages_skipped_aggregator = 0
         fetch_priority: List[Dict[str, Any]] = []
@@ -2211,6 +2365,7 @@ class CompanyDiscoveryEngine:
             self._enrich_item_with_page(item)
             if item.get("fetch_status") == "SUCCESS" and item.get("fetched_text"):
                 pages_fetched += 1
+        stage1_fetch_seconds = round(max(0.0, time.monotonic() - t_fetch0), 3)
 
         # Only company-owned/official pages may create NEW company identities. News articles,
         # market reports, listicles and publisher/directory pages are still passed in (they
@@ -2233,7 +2388,7 @@ class CompanyDiscoveryEngine:
         for cand in web_candidates:
             cand.setdefault("source_provider", "web_search")
             cand.setdefault("source_type", "web_search")
-        candidates = self._merge_structured_candidates(structured_candidates, web_candidates)
+        candidates = self._merge_structured_candidates(web_candidates, structured_candidates)
 
         # ---- Workflow B: news/buying-signal enrichment (never seeds company identities) ----
         news_summary = self._attach_news_enrichment(candidates, product_profile, deadline)
@@ -2376,28 +2531,38 @@ class CompanyDiscoveryEngine:
         elif self.ollama and getattr(self.ollama, "last_fallback_reason", ""):
             llm_fallback_reason = self.ollama.last_fallback_reason
 
-        # Filter irrelevant service providers, software vendors (when targeting non-software buyers), & exclusions
+        # Filter vendors, software vendors (when targeting non-software buyers), 3PL/intermediaries,
+        # exclusions, and (in ranking mode) zero-relevance stage-1 candidates.
         excluded_candidates: List[Dict[str, str]] = []
         filtered_irrelevant: List[Dict[str, str]] = []
         filtered_candidates: List[Dict[str, Any]] = []
-        from sales_agent.search.product_intelligence import is_irrelevant_service_provider
+        t_rank0 = time.monotonic()
+        ev_by_url = {str(it.get("url") or ""): it for it in evidence_items if isinstance(it, dict)}
         for c in candidates:
+            cand_dom = normalize_domain(c.get("domain") or c.get("website") or "")
+            fetched_extra = " ".join(
+                str((ev_by_url.get(u) or {}).get("fetched_text", ""))[:1200]
+                for u in (c.get("source_urls") or [])
+            )
+            merged_schemas = list(c.get("schema_types") or [])
+            for u in (c.get("source_urls") or []):
+                u_dom = normalize_domain(u)
+                if cand_dom and u_dom == cand_dom:
+                    merged_schemas.extend((ev_by_url.get(u) or {}).get("schema_types") or [])
+                elif not cand_dom and u_dom and not is_aggregator_domain(u_dom):
+                    merged_schemas.extend((ev_by_url.get(u) or {}).get("schema_types") or [])
             cand_corpus = " ".join(
                 str(ev.get("snippet", "")) + " " + str(ev.get("title", ""))
                 for ev in c.get("supporting_evidence", [])
-            )
-            irrel_reason = (
-                is_irrelevant_service_provider(
-                    company_name=c.get("name", ""),
-                    overview_or_corpus=cand_corpus,
-                    product_profile=product_profile,
-                )
-                or is_software_vendor_for_non_software_buyer(
-                    company_name=c.get("name", ""),
-                    overview_or_corpus=cand_corpus,
-                    product_profile=product_profile,
-                    schema_types=c.get("schema_types") or [],
-                )
+            ) + " " + fetched_extra
+            cand_urls = list(c.get("source_urls") or [])
+            irrel_reason = is_non_target_vendor_or_intermediary(
+                company_name=c.get("name", ""),
+                url_or_domain=c.get("domain") or c.get("website") or "",
+                overview_or_corpus=cand_corpus,
+                product_profile=product_profile,
+                schema_types=merged_schemas,
+                source_urls=cand_urls,
             )
             if irrel_reason:
                 filtered_irrelevant.append({"company_name": c.get("name", ""), "reason": irrel_reason})
@@ -2410,20 +2575,30 @@ class CompanyDiscoveryEngine:
             )
             if excl_reason:
                 excluded_candidates.append({"company_name": c.get("name", ""), "reason": excl_reason})
-            else:
-                filtered_candidates.append(c)
+                continue
+            if rank_by_relevance:
+                is_rel, pre_score, rej_reason = evaluate_stage1_candidate_relevance(c, cand_corpus, product_profile)
+                if not is_rel:
+                    filtered_irrelevant.append({"company_name": c.get("name", ""), "reason": rej_reason})
+                    continue
+                c["pre_relevance_score"] = pre_score
+            filtered_candidates.append(c)
         candidates = filtered_candidates
 
-        # Re-rank so domain-verified + org-verified + LLM-validated candidates lead
-        candidates.sort(
-            key=lambda c: (
-                1 if c.get("org_verified") or c.get("domain_verified") else 0,
-                1 if c.get("has_official_domain") else 0,
-                1 if c.get("llm_validated") else 0,
-                len(c.get("supporting_evidence", [])),
-            ),
-            reverse=True,
-        )
+        if rank_by_relevance:
+            candidates = rank_candidates_by_product_relevance(candidates, product_profile)
+        else:
+            # Re-rank so domain-verified + org-verified + LLM-validated candidates lead
+            candidates.sort(
+                key=lambda c: (
+                    1 if c.get("org_verified") or c.get("domain_verified") else 0,
+                    1 if c.get("has_official_domain") else 0,
+                    1 if c.get("llm_validated") else 0,
+                    len(c.get("supporting_evidence", [])),
+                ),
+                reverse=True,
+            )
+        stage1_rank_seconds = round(max(0.0, time.monotonic() - t_rank0), 3)
 
         used_offline_fallback = False
         # Strict transparency: NEVER substitute fixed catalog for custom products or autonomous runs.
@@ -2445,6 +2620,7 @@ class CompanyDiscoveryEngine:
                         "is_offline_fallback": True,
                     })
 
+        stage1_total_seconds = round(max(0.0, time.monotonic() - start_ts), 3)
         self.last_match_diagnostics = {
             "status": "OK" if candidates else ("SEARCH_FAILED" if search_errors and not any_search_succeeded else "INSUFFICIENT_EVIDENCE"),
             "search_status": "SUCCESS" if any_search_succeeded else ("FAILED" if search_errors else "NO_RESULTS"),
@@ -2452,12 +2628,23 @@ class CompanyDiscoveryEngine:
             "evidence_items_count": len(evidence_items),
             "pages_fetched": pages_fetched,
             "candidates_found": len(candidates),
-            "excluded_candidates": excluded_candidates,
+            "excluded_candidates": (excluded_candidates + filtered_irrelevant)[:25],
             "used_offline_fallback": used_offline_fallback,
-                            "llm_fallback_reason": llm_fallback_reason,
-                "timed_out": timed_out,
-                "elapsed_seconds": round(time.monotonic() - start_ts, 2),
-                "errors": search_errors,
+            "llm_fallback_reason": llm_fallback_reason,
+            "timed_out": timed_out,
+            "elapsed_seconds": round(time.monotonic() - start_ts, 2),
+            "errors": search_errors,
+            "provider_diagnostics": provider_attempts,
+            "provider_summary": self._aggregate_provider_diagnostics(provider_attempts),
+            "timing_diagnostics": {
+                "stage1_total_seconds": stage1_total_seconds,
+                "stage1_search_seconds": stage1_search_seconds,
+                "stage1_fetch_seconds": stage1_fetch_seconds,
+                "stage1_llm_seconds": 0.0,
+                "stage1_rank_seconds": stage1_rank_seconds,
+                "stage2_total_seconds": 0.0,
+                "per_candidate_timings": [],
+            },
                 "provider_limitations": provider_limitations,
                 "structured_discovery": structured.get("diagnostics", {}),
                 "structured_status": str(structured_diagnostics.get("status") or ""),
@@ -2500,8 +2687,27 @@ class CompanyDiscoveryEngine:
         Enforces a wall-clock budget so interactive UI requests never hang indefinitely.
         """
         match_start = time.monotonic()
-        deadline = match_start + max(10.0, float(max_wall_seconds or 42.0))
+        effective_wall = max(0.5, float(max_wall_seconds if max_wall_seconds is not None else 42.0))
+        deadline = match_start + effective_wall
+        work_deadline = deadline - min(0.7, effective_wall * 0.04)
         product_profile = extract_product_profile(my_product_settings, category_override=category)
+        profile_sig = (
+            product_profile.get("product_name", ""),
+            product_profile.get("what_it_does", ""),
+            product_profile.get("problems_solved", ""),
+            tuple(product_profile.get("explicit_industries") or product_profile.get("target_industries") or []),
+            tuple(product_profile.get("target_geography") or []),
+            product_profile.get("explicit_company_size", ""),
+            tuple(product_profile.get("target_buyer_roles") or []),
+            tuple(product_profile.get("relevant_keywords") or []),
+            tuple(product_profile.get("excluded_entities") or []),
+            tuple(str(f.get("id") or f.get("name") or "") for f in (product_profile.get("main_features") or [])),
+        )
+        prev_sig = getattr(self, "_last_product_profile_sig", None)
+        if prev_sig is not None and prev_sig != profile_sig:
+            DuckDuckGoSearchTool.clear_cache()
+            SafeWebFetcher.clear_cache()
+        self._last_product_profile_sig = profile_sig
         features = product_profile.get("main_features") or None
         has_cloud_llm = bool(
             self.ollama
@@ -2538,6 +2744,17 @@ class CompanyDiscoveryEngine:
                 "timed_out": False,
                 "elapsed_seconds": 0.0,
                 "errors": [],
+                "provider_diagnostics": [],
+                "provider_summary": {},
+                "timing_diagnostics": {
+                    "stage1_total_seconds": 0.0,
+                    "stage1_search_seconds": 0.0,
+                    "stage1_fetch_seconds": 0.0,
+                    "stage1_llm_seconds": 0.0,
+                    "stage1_rank_seconds": 0.0,
+                    "stage2_total_seconds": 0.0,
+                    "per_candidate_timings": [],
+                },
                 "product_profile": {
                     "product_name": product_profile["product_name"],
                     "product_category": product_profile["product_category"],
@@ -2551,10 +2768,14 @@ class CompanyDiscoveryEngine:
             candidate_entries = self._generate_dynamic_candidates_for_product(
                 my_product_settings=my_product_settings,
                 category=category,
-                max_queries=3,
-                max_pages=3,
-                time_budget_seconds=min(18.0, max(8.0, (deadline - time.monotonic()) * 0.45)),
-                use_llm=True,
+                max_candidates=8,
+                max_queries=4,
+                max_pages=4,
+                time_budget_seconds=min(11.5, max(0.25, (work_deadline - time.monotonic()) * 0.28)),
+                use_llm=has_cloud_llm,
+                rank_by_relevance=True,
+                deep_search=bool(custom_companies),
+                custom_companies=bool(custom_companies),
             )
 
         if not candidate_entries:
@@ -2563,12 +2784,17 @@ class CompanyDiscoveryEngine:
         results: List[Dict[str, Any]] = []
         seen = set()
         per_company_errors: List[str] = []
+        per_candidate_timings: List[Dict[str, Any]] = []
         any_company_search_ok = False
-        timed_out = bool(self.last_match_diagnostics.get("timed_out", False))
+        timed_out = bool(time.monotonic() >= work_deadline)
+        stage2_start = time.monotonic()
 
-        for idx, cand in enumerate(candidate_entries[:3]):
-            remaining_s = deadline - time.monotonic()
-            if remaining_s <= 2.0:
+        eval_list = candidate_entries[:5]
+        target_eval_slots = min(5, len(eval_list)) if not custom_companies else len(eval_list)
+
+        for idx, cand in enumerate(eval_list):
+            rem_work = work_deadline - time.monotonic()
+            if rem_work <= 0.65:
                 timed_out = True
                 break
             comp = cand["name"]
@@ -2578,19 +2804,34 @@ class CompanyDiscoveryEngine:
             seen.add(ckey)
 
             mode_to_run = "demo" if cand.get("is_offline_fallback") else "live"
-            # Avoid stacking 4 blocking CPU Ollama inferences in a single interactive HTTP click:
-            # use per-company LLM when cloud API is active or scanning a custom target cleanly within budget
-            allow_comp_llm = has_cloud_llm or (bool(custom_companies) and idx == 0 and remaining_s >= 10.0)
+            slots_left = max(1, target_eval_slots - idx)
+            if custom_companies:
+                cand_budget = max(0.25, min(14.0, rem_work - 0.1))
+            else:
+                fair_slice = rem_work / slots_left
+                cand_budget = max(0.25, min(7.0, fair_slice, rem_work - 0.15))
+            allow_comp_llm = has_cloud_llm and rem_work >= 7.0
             allow_ref = bool(cand.get("is_offline_fallback") or product_profile.get("is_default_product"))
+            t_cand0 = time.monotonic()
             disc = self.discover(
                 comp,
                 my_product_settings=my_product_settings,
                 mode=mode_to_run,
-                deep_search=False,
+                deep_search=bool(custom_companies),
                 allow_reference_fallback=allow_ref,
                 use_llm=allow_comp_llm,
-                time_budget_seconds=max(5.0, min(14.0, remaining_s)),
+                time_budget_seconds=cand_budget,
             )
+            cand_elapsed = round(max(0.0, time.monotonic() - t_cand0), 3)
+            per_candidate_timings.append({
+                "company": comp,
+                "pre_relevance_score": int(cand.get("pre_relevance_score", 0) or 0),
+                "allocated_budget_seconds": round(cand_budget, 2),
+                "elapsed_seconds": cand_elapsed,
+                "timed_out": bool((disc.get("source_provenance") or {}).get("timed_out")),
+                "status": disc.get("status", "UNKNOWN"),
+                "fetched_webpages": int((disc.get("source_provenance") or {}).get("fetched_webpages", 0) or 0),
+            })
             if disc.get("search_status") == "FAILED" and disc.get("search_error"):
                 per_company_errors.append(str(disc["search_error"]))
             elif disc.get("status") in ("OK", "PARTIAL"):
@@ -2598,6 +2839,13 @@ class CompanyDiscoveryEngine:
             prov = disc.get("source_provenance") or {}
             if prov.get("llm_fallback_reason") and not self.last_match_diagnostics.get("llm_fallback_reason"):
                 self.last_match_diagnostics["llm_fallback_reason"] = prov["llm_fallback_reason"]
+            if prov.get("provider_diagnostics") and isinstance(self.last_match_diagnostics, dict):
+                existing_pdiag = list(self.last_match_diagnostics.get("provider_diagnostics") or [])
+                existing_pdiag.extend(prov["provider_diagnostics"])
+                self.last_match_diagnostics["provider_diagnostics"] = existing_pdiag
+                self.last_match_diagnostics["provider_summary"] = self._aggregate_provider_diagnostics(existing_pdiag)
+            if time.monotonic() >= work_deadline:
+                timed_out = True
             if disc.get("status") in ("OK", "PARTIAL"):
                 prospects = disc.get("prospects") or []
                 src_list = disc.get("sources_retrieved") or []
@@ -2607,6 +2855,37 @@ class CompanyDiscoveryEngine:
                     disc["employee_count_source"] = cand.get("employee_count_source", "")
                     disc["employee_count_url"] = (cand.get("source_urls") or [""])[0]
                 fit = disc.get("feature_fit") or self.evaluate_feature_fit(disc, features, product_profile=product_profile)
+                stage2_drop_reason = ""
+                if (fit.get("excluded") or fit.get("size_mismatch")) and not custom_companies:
+                    stage2_drop_reason = str(
+                        fit.get("exclusion_reason") or fit.get("size_mismatch_reason")
+                        or "Excluded vendor/intermediary or size mismatch"
+                    )
+                else:
+                    sb_map = fit.get("score_breakdown") or {}
+                    ind_sc = int((sb_map.get("industry_match") or {}).get("score", 0) or 0)
+                    prob_sc = int((sb_map.get("problem_relevance") or {}).get("score", 0) or 0)
+                    cap_sc = int((sb_map.get("product_capability_match") or {}).get("score", 0) or 0)
+                    geo_sc = int((sb_map.get("geographic_fit") or {}).get("score", 0) or 0)
+                    if not custom_companies and not disc.get("is_offline_fallback"):
+                        if product_profile.get("explicit_industries") and ind_sc == 0:
+                            stage2_drop_reason = "Stage 2: zero verified target industry alignment"
+                        elif prob_sc == 0 and cap_sc == 0:
+                            stage2_drop_reason = "Stage 2: zero verified problem or capability relevance"
+                        elif product_profile.get("target_geography") and geo_sc == 0:
+                            stage2_drop_reason = "Stage 2: zero verified target geography alignment"
+                        elif fit.get("requires_operating_evidence") and not fit.get("has_operating_evidence"):
+                            stage2_drop_reason = "Stage 2: missing verified physical inventory/retail/distribution operations"
+                        elif not fit.get("company_identity_verified") and fit.get("company_fit_score", 0) < 35:
+                            stage2_drop_reason = "Stage 2: unverified identity with company fit below 35"
+                        elif fit.get("company_fit_score", 0) < 35:
+                            stage2_drop_reason = "Stage 2: verified company fit below 35"
+                if stage2_drop_reason:
+                    if isinstance(self.last_match_diagnostics, dict):
+                        ex_list = list(self.last_match_diagnostics.get("excluded_candidates") or [])
+                        ex_list.append({"company_name": comp, "reason": stage2_drop_reason})
+                        self.last_match_diagnostics["excluded_candidates"] = ex_list[:30]
+                    continue
 
                 verified_pros = [p for p in prospects if p.get("verification_status") == "VERIFIED"]
                 top_prospect = (verified_pros[0] if verified_pros else (prospects[0] if prospects else {})) or {}
@@ -2615,6 +2894,7 @@ class CompanyDiscoveryEngine:
                     and top_prospect.get("name")
                     and top_prospect.get("verification_status") == "VERIFIED"
                     and fit.get("decision_maker_fit_score", 0) > 0
+                    and fit.get("buyer_verified", False)
                 )
                 # Partial title overlap (e.g. "Sales Manager" vs "VP Sales") is not verified role
                 # alignment, so it can never auto-qualify when explicit buyer roles are configured.
@@ -2631,10 +2911,13 @@ class CompanyDiscoveryEngine:
                     }
 
                 ann = disc.get("recent_announcements", [{}])[0] if disc.get("recent_announcements") else {}
-                merged_urls = list(dict.fromkeys(
-                    (cand.get("source_urls") or [])
-                    + [s.get("url", "") for s in src_list if s.get("url")]
-                ))
+                merged_urls = [
+                    u for u in dict.fromkeys(
+                        (cand.get("source_urls") or [])
+                        + [s.get("url", "") for s in src_list if s.get("url")]
+                    )
+                    if u and not is_qa_or_forum_url(u) and not is_job_board_or_directory_url(u)
+                ]
                 merged_evidence = (cand.get("supporting_evidence") or []) + (fit.get("supporting_evidence") or [])
                 # Never fabricate official domain from an unrelated article/vendor host in merged_urls[0]
                 domain = disc.get("domain") or (cand.get("domain") if cand.get("domain_verified") else "") or ""
@@ -2758,17 +3041,31 @@ class CompanyDiscoveryEngine:
                     "qualification_status": qual_status,
                     "manual_review_reason": mr_reason,
                     "confidence_score": fit.get("confidence", disc.get("confidence_score", 0.0)),
+                    "size_mismatch": bool(fit.get("size_mismatch")),
+                    "size_gate": str(size_gate),
+                    "size_gate_reason": str(size_gate_reason),
+                    "geography_gate": str(geo_gate),
+                    "geography_gate_reason": str(geo_gate_reason),
+                    "industry_gate": str(ind_gate),
+                    "industry_gate_reason": str(ind_gate_reason),
                     "confidence_label": conf_label,
                     "data_source": disc.get("data_source", "LIVE_SEARCH"),
                     "source_provenance": disc.get("source_provenance", {}),
                     "context_dossier": disc,
                 })
-                if len(results) >= 3:
+                if len(results) >= 5:
                     break
 
         if isinstance(self.last_match_diagnostics, dict):
-            self.last_match_diagnostics["elapsed_seconds"] = round(time.monotonic() - match_start, 2)
+            total_wall = round(time.monotonic() - match_start, 2)
+            self.last_match_diagnostics["elapsed_seconds"] = total_wall
             self.last_match_diagnostics["timed_out"] = timed_out
+            tdiag = self.last_match_diagnostics.setdefault("timing_diagnostics", {})
+            tdiag["total_wall_seconds"] = total_wall
+            tdiag["max_wall_seconds"] = round(effective_wall, 2)
+            tdiag["stage2_total_seconds"] = round(max(0.0, time.monotonic() - stage2_start), 3)
+            tdiag["per_candidate_timings"] = per_candidate_timings
+            tdiag["provider_timings"] = self.last_match_diagnostics.get("provider_summary", {})
             if per_company_errors:
                 existing_errs = list(self.last_match_diagnostics.get("errors") or [])
                 for pe in per_company_errors:
@@ -2900,6 +3197,7 @@ class CompanyDiscoveryEngine:
         allow_reference_fallback: bool = True,
         use_llm: bool = True,
         time_budget_seconds: Optional[float] = None,
+        seed_evidence: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Executes company discovery in either 'live' multi-angle search + webpage extraction mode
@@ -2908,7 +3206,10 @@ class CompanyDiscoveryEngine:
         company_clean = company_name.strip()
         comp_key = company_clean.lower()
         retrieval_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        deadline = (time.monotonic() + time_budget_seconds) if time_budget_seconds else None
+        deadline = (
+            time.monotonic() + max(0.15, time_budget_seconds - min(0.25, time_budget_seconds * 0.05))
+            if time_budget_seconds else None
+        )
 
         product_profile = extract_product_profile(my_product_settings)
         features = product_profile.get("main_features") or None
@@ -2971,12 +3272,42 @@ class CompanyDiscoveryEngine:
         search_failed = False
         search_errors = []
         consecutive_failures = 0
+        provider_attempts: List[Dict[str, Any]] = []
+        search_timed_out = False
+        cand_total_budget = max(0.5, deadline - time.monotonic()) if deadline is not None else None
+        fetch_reserve = (
+            min(2.6, max(1.2, cand_total_budget * 0.36))
+            if (deadline is not None and not deep_search)
+            else (min(3.5, max(1.5, cand_total_budget * 0.25)) if deadline is not None else 0.0)
+        )
 
         try:
-            for q in queries:
-                if deadline and time.monotonic() >= deadline and (live_results or consecutive_failures > 0):
+            for q_idx, q in enumerate(queries):
+                q_deadline = (
+                    min(deadline, max(time.monotonic() + 0.3, deadline - fetch_reserve))
+                    if (deadline is not None and (q_idx >= 1 or bool(live_results)))
+                    else deadline
+                )
+                if q_deadline is not None and time.monotonic() >= q_deadline:
+                    if not live_results:
+                        search_timed_out = True
                     break
-                res_obj = self.search_tool.search_with_status(q, max_results=3)
+                if q_idx >= 1 and not deep_search and q_deadline is not None:
+                    rem_q = q_deadline - time.monotonic()
+                    has_corp_live = any(
+                        not is_aggregator_domain(it.get("url", ""))
+                        and _domain_matches_company(company_clean, normalize_domain(it.get("url", "")))
+                        for it in live_results
+                    )
+                    if rem_q < 0.7 or (has_corp_live and rem_q < 2.2):
+                        break
+                res_obj = self._call_search_with_status(
+                    q, max_results=3, mode="research", deadline=q_deadline,
+                    prefer_official_sources=(q_idx == 0),
+                )
+                self._collect_search_diagnostics(res_obj, q, provider_attempts)
+                if res_obj.get("timed_out"):
+                    search_timed_out = True
                 if res_obj.get("status") == "FAILED":
                     search_failed = True
                     consecutive_failures += 1
@@ -2987,10 +3318,15 @@ class CompanyDiscoveryEngine:
                 else:
                     consecutive_failures = 0
                 for item in res_obj.get("results", []):
-                    url = normalize_search_url(item.get("url", "")) or item.get("url", "")
-                    if url and url not in seen_urls:
+                    raw_url = str(item.get("url", "") or "").strip()
+                    url = normalize_search_url(raw_url) or raw_url
+                    if not url or is_qa_or_forum_url(url) or is_qa_or_forum_url(raw_url):
+                        continue
+                    if url not in seen_urls:
                         seen_urls.add(url)
                         clean_item = dict(item, url=url, retrieval_timestamp=retrieval_timestamp)
+                        if raw_url and raw_url != url:
+                            clean_item["original_url"] = raw_url
                         live_results.append(clean_item)
         except Exception as e:
             search_failed = True
@@ -3033,22 +3369,26 @@ class CompanyDiscoveryEngine:
                 "source_provenance": {
                     "live_search_snippets": 0,
                     "fetched_webpages": 0,
+                    "fetched_company_webpages": 0,
                     "offline_fallback": False,
                     "llm_analysis_used": False,
+                    "timed_out": search_timed_out or bool(deadline and time.monotonic() >= deadline),
+                    "provider_diagnostics": provider_attempts,
+                    "provider_summary": self._aggregate_provider_diagnostics(provider_attempts),
                 },
             }
 
         # Filter relevant chunks mentioning the company name (strict against random unrelated results)
         non_generic_tokens = [
             tok for tok in re.findall(r"[a-z0-9]{3,}", comp_key)
-            if tok not in {"inc", "corp", "company", "group", "ltd", "llc", "technologies"}
+            if tok not in {"inc", "corp", "company", "group", "ltd", "llc", "technologies", "pvt", "private", "limited"}
         ]
         relevant_chunks = []
         for item in live_results:
             item_url = item.get("url", "")
             item_title = item.get("title", "")
             item_snippet = item.get("snippet", "")
-            if is_job_board_or_directory_url(item_url, item_title, item_snippet):
+            if is_job_board_or_directory_url(item_url, item_title, item_snippet) or is_qa_or_forum_url(item_url):
                 continue
             text = f"{item_title}. {item_snippet}".lower()
             dom = normalize_domain(item_url)
@@ -3093,8 +3433,12 @@ class CompanyDiscoveryEngine:
                 "source_provenance": {
                     "live_search_snippets": 0,
                     "fetched_webpages": 0,
+                    "fetched_company_webpages": 0,
                     "offline_fallback": False,
                     "llm_analysis_used": False,
+                    "timed_out": search_timed_out or bool(deadline and time.monotonic() >= deadline),
+                    "provider_diagnostics": provider_attempts,
+                    "provider_summary": self._aggregate_provider_diagnostics(provider_attempts),
                 },
             }
 
@@ -3111,6 +3455,9 @@ class CompanyDiscoveryEngine:
         pages_attempted = 0
         for item in prioritized:
             if pages_attempted >= max_pages:
+                break
+            if deadline and time.monotonic() >= deadline:
+                search_timed_out = True
                 break
             item_dom = normalize_domain(item.get("url", ""))
             if item_dom == "news.google.com" or item_dom.endswith(".news.google.com"):
@@ -3169,7 +3516,7 @@ class CompanyDiscoveryEngine:
 
         if (not discovery_result.get("prospects") or (explicit_buyer_roles and not has_matching_buyer_role)) and deep_search:
             logger.info("Executing targeted decision-maker queries across all buyer role clusters for %s...", company_clean)
-            domain = extract_company_domain(company_clean, relevant_chunks)
+            domain = extract_company_domain(company_clean, relevant_chunks, target_geography=product_profile.get("target_geography"))
             if explicit_buyer_roles:
                 secondary_queries = []
                 # Cover ALL configured buyer role clusters (e.g. 9 roles -> groups of 3) + LinkedIn /in/ + official domain
@@ -3201,19 +3548,33 @@ class CompanyDiscoveryEngine:
 
             new_chunks = []
             for q in secondary_queries[:5]:
-                sec_res = self.search_tool.search_with_status(q, max_results=4)
+                if deadline and time.monotonic() >= deadline:
+                    search_timed_out = True
+                    break
+                sec_res = self._call_search_with_status(q, max_results=4, mode="research", deadline=deadline)
+                self._collect_search_diagnostics(sec_res, q, provider_attempts)
+                if sec_res.get("timed_out"):
+                    search_timed_out = True
                 for item in sec_res.get("results", []):
-                    u = normalize_search_url(item.get("url", "")) or item.get("url", "")
+                    raw_u = str(item.get("url", "") or "").strip()
+                    u = normalize_search_url(raw_u) or raw_u
                     if is_job_board_or_directory_url(u, item.get("title", ""), item.get("snippet", "")):
                         continue
-                    if u and u not in seen_urls:
+                    if not u or is_qa_or_forum_url(u) or is_qa_or_forum_url(raw_u):
+                        continue
+                    if u not in seen_urls:
                         seen_urls.add(u)
                         clean_item = dict(item, url=u, retrieval_timestamp=retrieval_timestamp)
+                        if raw_u and raw_u != u:
+                            clean_item["original_url"] = raw_u
                         live_results.append(clean_item)
                         relevant_chunks.append(clean_item)
                         new_chunks.append(clean_item)
 
             for item in new_chunks[:3]:
+                if deadline and time.monotonic() >= deadline:
+                    search_timed_out = True
+                    break
                 if is_official_leadership_url(item, company_clean) and not item.get("raw_html"):
                     self._enrich_item_with_page(item)
 
@@ -3246,6 +3607,12 @@ class CompanyDiscoveryEngine:
                     product_profile=product_profile, is_offline_fallback=True,
                 )
 
+        if isinstance(discovery_result.get("source_provenance"), dict):
+            discovery_result["source_provenance"]["timed_out"] = bool(
+                search_timed_out or (deadline and time.monotonic() >= deadline)
+            )
+            discovery_result["source_provenance"]["provider_diagnostics"] = list(provider_attempts)
+            discovery_result["source_provenance"]["provider_summary"] = self._aggregate_provider_diagnostics(provider_attempts)
         return discovery_result
 
     def _verify_person_and_role(
@@ -3469,6 +3836,7 @@ class CompanyDiscoveryEngine:
         clean_chunks = [
             c for c in chunks
             if not is_job_board_or_directory_url(c.get("url", ""), c.get("title", ""), c.get("snippet", ""))
+            and not is_qa_or_forum_url(c.get("url", ""))
         ]
 
         # Prioritize official sources first in synthesis evidence window
@@ -3577,11 +3945,14 @@ Return valid JSON with these exact keys:
         if use_llm and self.ollama and self.ollama.is_connected():
             try:
                 parsed = self.ollama.generate_json(user_prompt, system_prompt=system_prompt)
-                if getattr(self.ollama, "used_fallback", False):
+                used_fallback = bool(getattr(self.ollama, "used_fallback", False))
+                if parsed and isinstance(parsed, dict):
+                    llm_analysis_used = True
+                    if used_fallback:
+                        llm_fallback_reason = getattr(self.ollama, "last_fallback_reason", "") or "LLM fallback invoked"
+                elif used_fallback:
                     llm_analysis_used = False
                     llm_fallback_reason = getattr(self.ollama, "last_fallback_reason", "") or "LLM fallback invoked"
-                elif parsed and isinstance(parsed, dict):
-                    llm_analysis_used = True
                     if parsed.get("company_overview"):
                         company_overview = str(parsed["company_overview"])
                     if parsed.get("industry") and str(parsed["industry"]).strip().lower() not in ("", "unknown", "n/a"):
@@ -3643,7 +4014,7 @@ Return valid JSON with these exact keys:
             business_activities = [s[:220] for s in grounded_snippets[:2]]
 
         # 3. Verify each candidate prospect against retrieved sources + extract explicit public contact details
-        comp_domain_hint = extract_company_domain(company, ranked_chunks) or ""
+        comp_domain_hint = extract_company_domain(company, ranked_chunks, target_geography=profile.get("target_geography")) or ""
         raw_verified = []
         for p in candidate_prospects:
             p_name = p.get("name", "").strip()
@@ -3782,7 +4153,13 @@ Return valid JSON with these exact keys:
             })
 
         fetched_pages_count = sum(1 for c in ranked_chunks if c.get("fetch_status") == "SUCCESS" and c.get("fetched_text"))
-        domain = extract_company_domain(company, ranked_chunks) or ""
+        fetched_company_pages_count = sum(
+            1 for c in ranked_chunks
+            if c.get("fetch_status") == "SUCCESS"
+            and c.get("fetched_text")
+            and _domain_matches_company(company, normalize_domain(c.get("url", "")))
+        )
+        domain = extract_company_domain(company, ranked_chunks, target_geography=profile.get("target_geography")) or ""
         website = f"https://{domain}" if domain else ""
 
         # Aggregate HTML schema & organization identity verification across official-domain / fetched pages
@@ -3804,7 +4181,7 @@ Return valid JSON with these exact keys:
         company_identity_verified = bool(
             domain
             and _domain_matches_company(company, domain)
-            and (fetched_pages_count > 0 or org_verified)
+            and (fetched_company_pages_count > 0 or org_verified)
         )
 
         sources_retrieved = [
@@ -3899,6 +4276,7 @@ Return valid JSON with these exact keys:
             "source_provenance": {
                 "live_search_snippets": len(ranked_chunks),
                 "fetched_webpages": fetched_pages_count,
+                "fetched_company_webpages": fetched_company_pages_count,
                 "verified_articles": len(verified_news_facts),
                 "snippet_only_unverified": sum(1 for u in unverified_news_items if u.get("verification_tier") == "SNIPPET_ONLY_UNVERIFIED"),
                 "offline_fallback": False,

@@ -388,6 +388,170 @@ class TestFreeLLMAPIAndSettingsPersistence(unittest.TestCase):
                 if os.path.exists(p):
                     os.unlink(p)
 
+    def test_freellmapi_unreachable_skips_fast_in_discovery_and_preserves_fallback_llm(self):
+        from datetime import datetime, timezone
+        from sales_agent.search.discovery import CompanyDiscoveryEngine
+        from sales_agent.search.web_fetcher import SafeWebFetcher
+
+        OllamaClient.reset_cooldown()
+        # 1. FreeLLMAPI unavailable at loopback -> fast connect timeout, immediate cooldown, clean fallback to NVIDIA NIM
+        seen_urls = []
+        seen_timeouts = []
+
+        def fake_post(url, headers=None, json=None, timeout=None, proxies=None):
+            seen_urls.append(url)
+            seen_timeouts.append(timeout)
+            if "127.0.0.1:31415" in url:
+                raise requests.exceptions.ConnectionError("Connection refused")
+            if "integrate.api.nvidia.com" in url:
+                return _mock_http_response(
+                    200,
+                    {
+                        "model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": (
+                                    '{"company_overview": "MetroMart India operates 40 retail stores and regional warehouses in India.", '
+                                    '"industry": "Retail", '
+                                    '"business_activities": ["Multi-location retail inventory management"], '
+                                    '"recent_announcements": [], '
+                                    '"potential_business_needs": ["Demand forecasting and stock replenishment"], '
+                                    '"why_potential_buyer": "Expanding retail warehouses across India.", '
+                                    '"prospects": []}'
+                                ),
+                            }
+                        }],
+                    },
+                )
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        fl_with_nv = OllamaClient(
+            base_url="http://127.0.0.1:59999",
+            nvidia_api_key="nvapi-DUMMY_FALLBACK",
+            gemini_api_key="",
+            freellmapi_api_key="freellmapi-DUMMY_UNREACHABLE",
+            freellmapi_base_url="http://127.0.0.1:31415/v1",
+            provider="freellmapi",
+            cooldown_seconds=60.0,
+        )
+
+        with patch("sales_agent.llm.ollama_client.requests.post", side_effect=fake_post):
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            engine = CompanyDiscoveryEngine(ollama=fl_with_nv)
+            stockpilot_settings = {
+                "product_name": "StockPilot AI",
+                "what_it_does": "AI inventory management for retailers and distributors.",
+                "target_industries": "Retail, Wholesale",
+                "target_geography": "India",
+                "product_features": "[]",
+            }
+            with patch.object(
+                engine.search_tool,
+                "search_with_status",
+                return_value={
+                    "status": "SUCCESS",
+                    "results": [{
+                        "title": "MetroMart India Retail expands warehouses",
+                        "url": "https://www.metromartindia.com/about",
+                        "snippet": f"Published {today}. MetroMart India Retail operates warehouses and retail stores in India.",
+                    }],
+                    "error": None,
+                    "backend": "mock",
+                    "provider_diagnostics": [],
+                },
+            ), patch.object(
+                SafeWebFetcher,
+                "fetch_page",
+                return_value={
+                    "fetch_status": "SUCCESS",
+                    "url": "https://www.metromartindia.com/about",
+                    "text": f"Published {today}. MetroMart India operates retail stores and warehouse replenishment in India.",
+                    "org_name": "MetroMart India",
+                    "legal_name": "MetroMart India",
+                    "schema_types": ["Organization"],
+                },
+            ):
+                disc = engine.discover(
+                    "MetroMart India",
+                    my_product_settings=stockpilot_settings,
+                    mode="live",
+                    allow_reference_fallback=False,
+                    use_llm=True,
+                    time_budget_seconds=12.0,
+                )
+                # Second call during cooldown must skip FreeLLMAPI immediately (0 extra 31415 attempts)
+                second = fl_with_nv.generate("follow up", timeout_seconds=5.0)
+
+        self.assertIn(disc["status"], ("OK", "PARTIAL"))
+        self.assertTrue(disc["source_provenance"]["llm_analysis_used"])
+        self.assertEqual(fl_with_nv.last_provider_used, "NVIDIA NIM")
+        self.assertFalse(fl_with_nv.is_freellmapi_available())
+        self.assertIn("MetroMart India", second)
+        self.assertEqual(sum(1 for u in seen_urls if "31415" in u), 1)
+        # Verify loopback connect timeout was fast (<= 1.5s) and clamped to budget
+        self.assertIsInstance(seen_timeouts[0], tuple)
+        self.assertLessEqual(seen_timeouts[0][0], 1.5)
+
+        # 2. If ALL optional LLM providers fail (including dead FreeLLMAPI), discovery degrades gracefully without crashing
+        OllamaClient.reset_cooldown()
+        dead_client = OllamaClient(
+            base_url="http://127.0.0.1:59999",
+            nvidia_api_key="nvapi-DUMMY_429",
+            gemini_api_key="",
+            freellmapi_api_key="freellmapi-DUMMY_DEAD",
+            freellmapi_base_url="http://127.0.0.1:31415/v1",
+            provider="auto",
+            cooldown_seconds=60.0,
+        )
+
+        def fail_all_post(url, headers=None, json=None, timeout=None, proxies=None):
+            if "nvidia.com" in url:
+                return _mock_http_response(429, "NVIDIA rate limit exceeded")
+            raise requests.exceptions.ConnectionError("Connection refused")
+
+        with patch("sales_agent.llm.ollama_client.requests.post", side_effect=fail_all_post):
+            eng2 = CompanyDiscoveryEngine(ollama=dead_client)
+            with patch.object(
+                eng2.search_tool,
+                "search_with_status",
+                return_value={
+                    "status": "SUCCESS",
+                    "results": [{
+                        "title": "MetroMart India Retail expands warehouses",
+                        "url": "https://www.metromartindia.com/about",
+                        "snippet": "MetroMart India Retail operates warehouses and retail stores in India.",
+                    }],
+                    "error": None,
+                    "backend": "mock",
+                    "provider_diagnostics": [],
+                },
+            ), patch.object(
+                SafeWebFetcher,
+                "fetch_page",
+                return_value={
+                    "fetch_status": "SUCCESS",
+                    "url": "https://www.metromartindia.com/about",
+                    "text": "MetroMart India operates retail stores and warehouse replenishment in India.",
+                    "org_name": "MetroMart India",
+                    "legal_name": "MetroMart India",
+                    "schema_types": ["Organization"],
+                },
+            ):
+                disc_det = eng2.discover(
+                    "MetroMart India",
+                    my_product_settings=stockpilot_settings,
+                    mode="live",
+                    allow_reference_fallback=False,
+                    use_llm=True,
+                    time_budget_seconds=10.0,
+                )
+
+        self.assertIn(disc_det["status"], ("OK", "PARTIAL"))
+        self.assertFalse(disc_det["source_provenance"]["llm_analysis_used"])
+        self.assertIn("NVIDIA NIM", dead_client.last_fallback_reason or "")
+        self.assertFalse(dead_client.is_freellmapi_available())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

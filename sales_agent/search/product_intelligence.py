@@ -1,4 +1,5 @@
 import re
+import functools
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
@@ -85,6 +86,65 @@ IDENTITY_BLOCKED_SOURCE_TYPES = frozenset({
 })
 
 
+_AGENCY_AND_PUBLICATION_TEXT_MARKERS = (
+    "custom software development", "software development company", "software development agency",
+    "web development agency", "mobile app development company", "dedicated development team",
+    "hire dedicated developers", "it outsourcing", "outstaffing", "offshore development",
+    "seo agency", "digital marketing agency", "performance marketing agency", "link building agency",
+    "breaking news and analysis", "business news channel", "online trade publication",
+    "user research platform", "market research platform", "recruit research participants",
+    "paid surveys and user interviews",
+)
+
+_ARTICLE_URL_MARKERS = (
+    "/article/", "/articles/", "/news/", "/blog/", "/insights/", "/guide/", "/guides/",
+    "/magazine/", "/story/", "/stories/", "/market/", "/markets/", "/opinion/", "/editorial/",
+    "/press-release/", "/updates/", "/tag/", "/tags/", "/topic/", "/topics/", "/viewpoints/",
+)
+
+_COUNTRY_CITY_AND_LOCALE_MARKERS: Dict[str, Tuple[str, ...]] = {
+    "india": (
+        "mumbai", "delhi", "new delhi", "bengaluru", "bangalore", "hyderabad", "chennai",
+        "kolkata", "pune", "ahmedabad", "surat", "jaipur", "lucknow", "kanpur", "nagpur",
+        "indore", "bhopal", "kochi", "cochin", "coimbatore", "kozhikode", "goa", "gurugram",
+        "gurgaon", "noida", "faridabad", "chandigarh", "ludhiana", "vadodara", "nashik",
+        "rajkot", "guwahati", "bhubaneswar", "patna", "maharashtra", "karnataka",
+        "tamil nadu", "telangana", "gujarat", "rajasthan", "kerala", "uttar pradesh",
+        "haryana", "pan-india", "pan india", "crore", "lakh",
+    ),
+    "united states": ("san francisco", "new york", "chicago", "austin", "seattle", "boston", "california", "texas", "florida"),
+    "united kingdom": ("london", "manchester", "birmingham", "edinburgh"),
+    "germany": ("berlin", "munich", "hamburg", "frankfurt"),
+    "canada": ("toronto", "vancouver", "montreal", "ontario"),
+    "australia": ("sydney", "melbourne", "brisbane", "perth"),
+}
+
+_GEO_COUNTRY_SIGNATURES: Dict[str, Tuple[Tuple[str, ...], Tuple[str, ...]]] = {
+    "india": ((".in", ".co.in", "india"), ("bangladesh", ".bd", "bd.com", "pakistan", ".pk", "new zealand", ".co.nz", ".uk", ".co.uk", ".de", ".au")),
+    "united states": ((".us", ".com", "usa", "united states"), (".co.in", ".in", ".co.uk", ".de", ".bd")),
+    "germany": ((".de", "germany", "gmbh"), (".co.in", ".in", ".bd", ".co.uk")),
+    "united kingdom": ((".uk", ".co.uk", "united kingdom"), (".co.in", ".in", ".de", ".bd")),
+    "canada": ((".ca", "canada"), (".co.in", ".in", ".co.uk", ".de", ".bd")),
+    "australia": ((".au", ".com.au", "australia"), (".co.in", ".in", ".co.uk", ".de", ".bd")),
+    "singapore": ((".sg", ".com.sg", "singapore"), (".co.in", ".in", ".co.uk", ".de", ".bd")),
+}
+
+_PUBLICATION_NAME_WORDS = (
+    "journal", "tribune", "gazette", "herald", "chronicle", "telegraph",
+    "magazine", "digest", "observer", "tv18", "newswire", "daily",
+)
+
+_QA_FORUM_DOMAINS = {
+    "zhihu.com", "zhidao.baidu.com", "tieba.baidu.com", "baidu.com",
+    "quora.com", "stackexchange.com", "stackoverflow.com", "superuser.com",
+    "serverfault.com", "askubuntu.com", "reddit.com", "answers.com",
+    "chegg.com", "coursehero.com", "experts-exchange.com", "brainly.com", "brainly.in",
+}
+
+
+_AGGREGATOR_DOMAINS.update(['123helpme.com', 'academia.edu', 'adweek.com', 'alibaba.com', 'answers.com', 'askubuntu.com', 'baidu.com', 'bartleby.com', 'brainly.com', 'brainly.in', 'britannica.com', 'byjus.com', 'cambridge.org', 'chegg.com', 'cio.com', 'collinsdictionary.com', 'computerworld.com', 'coursehero.com', 'coursera.org', 'cram.com', 'dictionary.com', 'experts-exchange.com', 'franchiseindia.com', 'franchiseindia.in', 'geeksforgeeks.org', 'globalsources.com', 'gradesfixer.com', 'indianrealtynews.com', 'indianretailer.com', 'indiaretailbiz.com', 'indiaretailjobs.com', 'infoworld.com', 'investopedia.com', 'ivypanda.com', 'logisticsmgmt.com', 'martech.org', 'merriam-webster.com', 'moz.com', 'ndtvprofit.com', 'ondc.org', 'researchgate.net', 'retailbiz.com', 'retaildive.com', 'searchenginejournal.com', 'searchengineland.com', 'serverfault.com', 'siliconindia.com', 'stackexchange.com', 'stackoverflow.com', 'studocu.com', 'superuser.com', 'supplychainbrain.com', 'supplychaindive.com', 'techrepublic.com', 'thehindubusinessline.com', 'thesaurus.com', 'tieba.baidu.com', 'tracxn.co', 'tradewheel.com', 'udemy.com', 'ukessays.co.uk', 'ukessays.com', 'vccircle.com', 'vedantu.com', 'wiktionary.org', 'zhidao.baidu.com', 'zhihu.com'])
+
+
 def classify_source_type(url: str, title: str = "", snippet: str = "") -> str:
     """
     Classify a search result/page before fetching it.
@@ -144,22 +204,38 @@ def classify_source_type(url: str, title: str = "", snippet: str = "") -> str:
 
 
 def is_market_report_or_directory_page(url: str, title: str = "", corpus: str = "") -> bool:
-    """Detect industry reports, trade portals, encyclopedias, and Top-N listicles (never target buyer companies)."""
+    """Detect industry reports, trade portals, encyclopedias, academic pages, and Top-N listicles."""
     u_low = (url or "").lower()
     t_low = (title or "").lower()
+    c_low = (corpus or "").lower()[:600]
     if any(p in u_low for p in (
         "/industry/", "/market-report", "/market-size", "/market-takeaways", "/top-10-",
         "-companies-in-", "/companies-in-", "/companies-of-", "/best-", "/wiki/", "/trends/",
-        "/rankings/", "/list-of-", ".gov.in", ".gov/",
+        "/rankings/", "/list-of-", "/dictionary/", "/definition/", "/franchise", "/franchises/",
+        "/distributor-directory", "/directory/", "/dealers/", ".gov.in", ".gov/",
+        ".ac.in", ".edu.in", ".edu/", "/knowledge-hub/", "/courses/", "/course/", "/syllabus/",
+        "/essays/", "/essay/", "/dissertation", "/thesis/", "/marketing-essay",
+        "/tag/", "/tags/", "/topic/", "/topics/", "/viewpoints/",
     )):
+        return True
+    if re.search(r"\b(?:top\s+\d+|\d+\s+top|best\s+\d+|\d+\s+best)\b", t_low):
         return True
     if any(m in t_low for m in (
         "top 10 ", "top 20 ", "top 50 ", "top 100 ", "top warehousing", "top warehouse companies",
         "industry in india", "market size", "meaning, types", "what is ", "definition, examples",
         "outlook", "list of ", "companies in india", "best companies", "complete list",
+        "franchise opportunities", "franchise portal", "franchise directory",
+        "business opportunities", "distributor directory", "ways to ", "design your ",
+        "marketing essay", "essays", "dissertation", "modes reshaping",
+    )):
+        return True
+    if any(p in c_low for p in (
+        "franchise opportunities", "start a franchise", "find distributors",
+        "distributor directory", "b2b marketplace portal",
     )):
         return True
     return False
+
 
 _JOB_BOARD_HOST_BRANDS = (
     "indeed.", "glassdoor.", "naukri.", "foundit.", "monster.", "shine.com",
@@ -298,6 +374,11 @@ def is_job_board_or_directory_url(url: str, title: str = "", snippet: str = "") 
         return True
 
     combined = f"{title or ''} {snippet or ''}".lower()
+    job_listing_markers = (
+        r"\b(?:manager\s+operations|ecommerce\s+experience|career\s+opening|job\s+opening|vacancy|hiring\s+now|apply\s+now|experience\s*\d*\+?\s*years?)\b"
+    )
+    if re.search(job_listing_markers, combined):
+        return True
     if (host == "linkedin.com" or host.endswith(".linkedin.com") or "/jobs" in path) and re.search(
         r"\b(?:\d+\+?\s+.*\bjobs\b|\bjob\s+openings\b|\bapply\s+now\b)\b",
         combined,
@@ -327,14 +408,10 @@ def is_irrelevant_service_provider(
     product_profile: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     """
-    Reject recruitment/staffing agencies and job portals dynamically unless the saved
-    product profile explicitly targets HR/Recruiting/Staffing organizations.
+    Reject recruitment/staffing agencies, job portals, IT outsourcing/software agencies,
+    and media publications dynamically unless the saved product profile explicitly targets them.
     """
     prof = product_profile or {}
-    hr_target_tokens = {
-        "staffing", "recruiting", "recruitment", "talent acquisition",
-        "executive search", "manpower", "human resources", "hr tech",
-    }
     target_corpus = " ".join(
         [
             " ".join(prof.get("explicit_industries") or prof.get("target_industries") or []),
@@ -343,19 +420,46 @@ def is_irrelevant_service_provider(
             str(prof.get("ideal_customer_profile") or ""),
         ]
     ).lower()
-    if any(tok in target_corpus for tok in hr_target_tokens):
-        return None
 
     name_low = (company_name or "").strip().lower()
     corpus_low = (overview_or_corpus or "").strip().lower()
 
-    for marker in _RECRUITMENT_PROVIDER_NAME_MARKERS:
-        if marker in name_low:
-            return f"Irrelevant service provider filtered ('{company_name}' appears to be a staffing/recruitment agency)."
+    hr_target_tokens = {
+        "staffing", "recruiting", "recruitment", "talent acquisition",
+        "executive search", "manpower", "human resources", "hr tech",
+    }
+    if not any(tok in target_corpus for tok in hr_target_tokens):
+        for marker in _RECRUITMENT_PROVIDER_NAME_MARKERS:
+            if marker in name_low:
+                return f"Irrelevant service provider filtered ('{company_name}' appears to be a staffing/recruitment agency)."
 
-    for marker in _RECRUITMENT_PROVIDER_TEXT_MARKERS:
-        if marker in corpus_low:
-            return f"Irrelevant service provider filtered (evidence identifies '{company_name}' as '{marker}')."
+        for marker in _RECRUITMENT_PROVIDER_TEXT_MARKERS:
+            if marker in corpus_low:
+                return f"Irrelevant service provider filtered (evidence identifies '{company_name}' as '{marker}')."
+
+    agency_or_media_targets = {
+        "software development", "it outsourcing", "it services", "consulting",
+        "marketing agency", "advertising", "media", "publishing", "market research",
+        "agency", "saas", "software",
+    }
+    if prof.get("explicit_industries") and not any(tok in target_corpus for tok in agency_or_media_targets):
+        if any(pub in name_low for pub in _PUBLICATION_NAME_WORDS):
+            return f"Irrelevant publication filtered ('{company_name}' appears to be a media/news publication)."
+        for marker in _AGENCY_AND_PUBLICATION_TEXT_MARKERS:
+            if marker in corpus_low:
+                return f"Irrelevant service provider filtered (evidence identifies '{company_name}' as '{marker}')."
+
+    # Academic / training / essay portals (e.g. IIT Knowledge Hub / UKEssays) when education is not targeted
+    edu_target_tokens = {"education", "edtech", "university", "college", "training", "school", "academic"}
+    if not any(tok in target_corpus for tok in edu_target_tokens):
+        if (
+            any(dom_sfx in corpus_low for dom_sfx in (".ac.in", ".edu.in", "/knowledge-hub/", "/essays/", "/essay/", "ukessays"))
+            or any(
+                edu_tok in name_low
+                for edu_tok in ("iit ", "iitk", "university", "institute of technology", "academy", "college", "eicta", "essay", "ukessays")
+            )
+        ):
+            return f"Excluded academic/essay institution '{company_name}' (not a commercial buyer)."
 
     return None
 
@@ -400,6 +504,12 @@ _NON_COMPANY_SINGLE_WORDS = {
     "cloud", "digital", "global", "modern", "future", "inside", "around", "about",
     "read", "see", "learn", "more", "home", "page", "article", "news", "press",
 }
+
+_MEDIA_AND_GENERIC_NAMES.update(['adweek', 'alibaba', 'britannica', 'business opportunities', 'business standard', 'cnbctv18', 'coursera', 'dictionary', 'economic times', 'entrackr', 'exportersindia', 'financial express', 'franchise india', 'geeksforgeeks', 'history', 'history stack', 'inc42', 'indiamart', 'indianretailer', 'inventory management software', 'justdial', 'livemint', 'merriam webster', 'merriam-webster', 'ondc', 'online inventory', 'open network', 'politics', 'retail dive', 'search engine journal', 'search engine land', 'siliconindia', 'stackexchange', 'stackoverflow', 'supply chain dive', 'thesaurus', 'times of india', 'tradeindia', 'tradewheel', 'udemy', 'vccircle', 'wiktionary', 'yourstory'])
+
+_NON_COMPANY_STARTERS += tuple(['automate ', 'boost ', 'build ', 'discover ', 'explore ', 'grow ', 'improve ', 'manage ', 'modernize ', 'optimize ', 'reduce ', 'scale ', 'streamline ', 'transform ', 'unlock ', 'upgrade '])  # local regression additions
+
+_NON_COMPANY_SINGLE_WORDS.update(['apac', 'asia', 'australia', 'bangalore', 'bengaluru', 'canada', 'chennai', 'china', 'delhi', 'emea', 'europe', 'france', 'germany', 'history', 'hyderabad', 'india', 'indian', 'japan', 'kolkata', 'latam', 'mumbai', 'politics', 'pune', 'singapore', 'stackexchange', 'stackoverflow', 'uk', 'usa'])
 
 _PERSON_TITLE_PREFIXES = (
     "ceo ", "cto ", "cfo ", "coo ", "ciso ", "cio ", "vp ", "president ",
@@ -541,6 +651,9 @@ _NON_BRAND_DESCRIPTOR_WORDS = {
 }
 
 
+_NON_BRAND_DESCRIPTOR_WORDS.update(['accounting', 'advanced', 'automate', 'autonomous', 'barcode', 'billing', 'brands', 'clinic', 'clinics', 'companies', 'complete', 'crm', 'dental', 'easy', 'erp', 'factories', 'factory', 'forecasting', 'franchise', 'franchises', 'growth', 'hospital', 'hospitals', 'hr', 'integrated', 'manufacturing', 'merchants', 'multichannel', 'offline', 'omnichannel', 'online', 'open', 'payroll', 'pharmacies', 'pharmacy', 'pos', 'providers', 'realtime', 'replenishment', 'rfid', 'scheduling', 'sellers', 'simple', 'suppliers', 'total', 'tracking', 'upgrade', 'vendors', 'wms'])
+
+
 def _clean_phrase_truncation(text: str, max_len: int = 90) -> str:
     """Truncate text cleanly at a word boundary and strip dangling commas, punctuation, or conjunctions."""
     raw = " ".join((text or "").split()).strip()
@@ -649,36 +762,78 @@ def is_software_vendor_for_non_software_buyer(
     schema_types: Optional[List[str]] = None,
 ) -> Optional[str]:
     """
-    Detect B2B SaaS / software vendors masquerading as physical-industry buyer companies
-    when configured explicit target industries do NOT include software/SaaS/IT.
+    Detect B2B SaaS / software vendors, research panels, and software agencies masquerading
+    as physical-industry buyer companies when target buyers are non-software operators.
     """
     prof = product_profile or {}
+    op_flags = _product_targets_operator_buyers(prof)
     explicit_inds = prof.get("explicit_industries") or []
-    if not explicit_inds:
+    if not explicit_inds and not op_flags["is_operator_target"]:
+        return None
+    if op_flags["allow_software_vendors"]:
         return None
     ind_corpus = " ".join(explicit_inds).lower()
-    if any(tok in ind_corpus for tok in ("software", "saas", "technology", "tech", "cloud", "developer", "it ")):
+    if (
+        not op_flags["is_operator_target"]
+        and any(tok in ind_corpus for tok in ("software", "saas", "technology", "tech", "cloud", "developer", "it ", "agency", "consulting"))
+    ):
         return None
 
     corpus_low = (overview_or_corpus or "").lower()
+    name_low = (company_name or "").strip().lower()
     stypes_low = {str(s).strip().lower() for s in (schema_types or [])}
     is_software_schema = "softwareapplication" in stypes_low or "webapplication" in stypes_low
     software_vendor_phrases = (
         "operations software for",
         "management software for",
+        "inventory management software",
+        "warehouse management system",
+        "warehouse management software",
+        "order management software",
+        "online inventory management",
+        "cloud inventory software",
+        "erp software",
+        "pos software",
         "software platform for",
         "saas platform",
         "software for india",
         "free trial",
+        "start free trial",
+        "sign up free",
         "book a demo",
+        "request a demo",
         "retail operations platform",
         "web app at ",
+        "custom software development",
+        "software development company",
+        "software development agency",
+        "hire dedicated developers",
+        "user research platform",
+        "paid surveys",
+        "research participants",
+        "api documentation",
+        "pricing plans",
+        "shopify app",
     )
     hits = sum(1 for p in software_vendor_phrases if p in corpus_low)
-    if is_software_schema or hits >= 2 or (hits >= 1 and "pricing" in corpus_low and "software" in corpus_low):
+    has_saas_cta = any(cta in corpus_low for cta in ("book a demo", "request a demo", "start free trial", "free trial", "sign up free", "pricing"))
+    self_identifies_software = any(
+        sw in corpus_low
+        for sw in ("software", "saas", "platform", "app development", "web app", "research panel", "api")
+    )
+    name_sells_software = any(
+        sw in name_low for sw in ("inventory software", "erp software", "pos software", "wms software", "zoho inventory")
+    )
+    if (
+        is_software_schema
+        or name_sells_software
+        or hits >= 2
+        or (hits >= 1 and has_saas_cta and self_identifies_software)
+        or any(ag in corpus_low for ag in ("custom software development", "software development agency", "user research platform", "it outsourcing"))
+    ):
         return (
-            f"Candidate '{company_name}' appears to be a software vendor/platform rather than "
-            f"a target operator in {', '.join(explicit_inds[:3])}."
+            f"Candidate '{company_name}' appears to be a software vendor/competitor rather than "
+            f"an operating target company in {', '.join(explicit_inds[:3] or ['configured ICP'])}."
         )
     return None
 
@@ -695,9 +850,12 @@ def is_valid_company_candidate(
     clean = clean_company_display_name(name)
     if not clean or len(clean) < 2 or len(clean) > 55:
         return False
+    if "..." in clean or "\u2026" in clean or (name or "").strip().endswith(("...", "\u2026")):
+        return False
 
     words = clean.split()
-    if len(words) > 5:
+    max_allowed_words = 7 if _STRICT_LEGAL_SUFFIX_RE.search(clean) else 5
+    if len(words) > max_allowed_words:
         return False
 
     low = clean.lower()
@@ -726,8 +884,21 @@ def is_valid_company_candidate(
     if any(low.startswith(prefix) for prefix in _PERSON_TITLE_PREFIXES):
         return False
 
-    # Reject strings containing question marks or URLs/emails
+    # Reject marketing CTAs / headings containing first/second-person possessive pronouns
+    if not bool(_STRICT_LEGAL_SUFFIX_RE.search(clean)) and re.search(r"\b(?:your|my|our|their)\b", low):
+        return False
+
+    # Reject strings containing question marks, domains/TLDs, editorial headlines, or URLs/emails
     if any(tok in low for tok in ("?", "http://", "https://", "www.", ".com/", "@")):
+        return False
+    if re.search(r"\.(?:com|co\.uk|in|co\.in|org|net|edu|ac\.in)\)?$", low) or ("(" in low and ")" in low and "." in low):
+        return False
+    if not bool(_STRICT_LEGAL_SUFFIX_RE.search(clean)) and any(
+        w in low for w in (
+            "official website", "official online store", "reshaping ", "modes reshaping",
+            "essay", "ukessays", "coursework", "retail biz", "retailjobs",
+        )
+    ):
         return False
 
     # Reject recruitment agencies / job boards directly during candidate extraction
@@ -736,6 +907,8 @@ def is_valid_company_candidate(
 
     # Reject role, department, UI-heading, product-category, or geographic-territory fragments
     has_strict_legal_suffix = bool(_STRICT_LEGAL_SUFFIX_RE.search(clean))
+    if not has_strict_legal_suffix and any(pub in words[-1].lower() for pub in _PUBLICATION_NAME_WORDS):
+        return False
     role_title_endings = {
         "manager", "director", "officer", "head", "specialist", "coordinator",
         "supervisor", "executive", "engineer", "analyst", "planner", "controller",
@@ -1178,6 +1351,11 @@ def size_qualification_gate(size_evaluation: Optional[Dict[str, Any]]) -> Tuple[
     if status == SIZE_MISMATCH and evaluation.get("mandatory"):
         return "REJECT", f"employee size is outside the configured ICP range ({evaluation.get('reason', '')})"
     if status == SIZE_UNKNOWN and evaluation.get("mandatory"):
+        count = evaluation.get("count")
+        min_v = evaluation.get("min")
+        max_v = evaluation.get("max")
+        if isinstance(count, (int, float)) and count > 0 and (min_v is None or count >= min_v) and (max_v is None or count <= max_v):
+            return "CONTINUE", ""
         return "MANUAL_REVIEW", (
             f"employee size could not be verified against the configured ICP range "
             f"({evaluation.get('reason', '')})"
@@ -1738,6 +1916,7 @@ def _industry_normalize(text: Any) -> str:
     return raw
 
 
+@functools.lru_cache(maxsize=2048)
 def _industry_phrase_variants(phrase: str) -> List[str]:
     """Small inflection tolerance (manufacturing/manufactures, food/foods, retail/retailer)
     on the last word, always matched with token boundaries and never as a substring."""
@@ -1762,6 +1941,7 @@ def _industry_phrase_variants(phrase: str) -> List[str]:
     return [v for v in variants if v]
 
 
+@functools.lru_cache(maxsize=4096)
 def _industry_phrase_in_text(phrase: str, text_low: str) -> bool:
     """Full-phrase/phrase-token matching with token boundaries (no substring matching)."""
     if not phrase or not text_low:
@@ -2170,6 +2350,7 @@ _FUNCTION_DEPARTMENT_LABELS: Dict[str, str] = {
 }
 
 
+@functools.lru_cache(maxsize=2048)
 def _role_functions_in(text: Any) -> List[str]:
     """Map a role title or business statement to generic business functions (token boundaries)."""
     raw = str(text or "")
@@ -2695,7 +2876,7 @@ def extract_product_profile(
         "main_features": main_features,
         "product_features": cleaned_features,
         "feature_fallback_mode": feature_fallback_mode,
-        "target_industries": industries[:6],
+        "target_industries": industries[:12],
         "explicit_industries": explicit_industries,
         "target_geography": target_geographies,
         "target_geography_raw": target_geography_raw,
@@ -2810,6 +2991,13 @@ def generate_product_discovery_queries(
     `max_queries` is optional. When omitted, all generated queries are returned (no
     arbitrary default cap); when supplied it is an explicit user-requested limit.
     """
+    product_profile = dict(product_profile or {})
+    if not (
+        product_profile.get("explicit_industries") is not None
+        or product_profile.get("main_features") is not None
+        or product_profile.get("product_category")
+    ) or isinstance(product_profile.get("target_industries"), str):
+        product_profile = extract_product_profile(product_profile)
     variable_fields = {
         product_profile.get("product_name", ""),
         product_profile.get("sender_company", ""),
@@ -2843,13 +3031,12 @@ def generate_product_discovery_queries(
 
     candidate_queries: List[str] = []
     for idx, industry in enumerate(industries):
-        candidate_queries.append(f"{industry} companies{geo_clause}{size_text}".strip())
-        if problem_clause:
-            candidate_queries.append(f"{industry}{geo_clause} {problem_clause} company".strip())
+        base = f"{industry} companies{geo_clause}{size_text} -top".strip()
         if idx == 0 and roles:
-            candidate_queries.append(
-                f"{industry}{geo_clause}{size_text} {' '.join(roles[:2])}".strip()
-            )
+            base = f"{base} {' '.join(roles[:2])}".strip()
+        candidate_queries.append(base)
+        if problem_clause:
+            candidate_queries.append(f"{industry}{geo_clause} {problem_clause} company -top".strip())
     if problem_clause and len(industries) > 1 and roles:
         candidate_queries.append(
             f"{' '.join(industries[:2])}{geo_clause} {problem_clause} {' '.join(roles[:1])}".strip()
@@ -3143,7 +3330,13 @@ def extract_companies_from_evidence(
     suffix_re = re.compile(
         r"\b([A-Z][A-Za-z0-9&\-]+(?:[^\S\r\n]+[A-Z][A-Za-z0-9&\-]+){0,2}[^\S\r\n]+"
         r"(?:Inc\.?|Corp\.?|Group|Health|Dental|Labs|Motors|Bank|Systems|Networks|"
-        r"Logistics|Robotics|Technologies|Financial|Partners|Clinic|Clinics|Medical|Software|Network|Co\.?))\b"
+        r"Logistics|Robotics|Technologies|Financial|Partners(?!\s+(?:with|for|to|up)\b)|"
+        r"Clinic|Clinics|Medical|Software|Network|Co\.?))\b"
+    )
+    partnership_split_re = re.compile(
+        r"\b([A-Z][A-Za-z0-9&\.\-]+(?:\s+[A-Z][A-Za-z0-9&\.\-]+){0,2})\s+"
+        r"(?:partners|partnered|tie(?:s|d)\s+up|collaborates|collaborated)\s+with\s+"
+        r"([A-Z][A-Za-z0-9&\.\-]+(?:\s+[A-Z][A-Za-z0-9&\.\-]+){0,3})(?=\s+(?:to|for|in|on|across)\b|[.,;]|$)"
     )
     action_re = re.compile(
         r"(?:^|[\n.;•])\s*([A-Z][A-Za-z0-9&\.\-]+(?:[^\S\r\n]+[A-Z][A-Za-z0-9&\.\-]+){0,2})[^\S\r\n]+"
@@ -3226,12 +3419,41 @@ def extract_companies_from_evidence(
             "is_aggregator": is_aggregator,
         })
 
+        # Legacy Google News RSS results are search-index entries, not the publisher's own
+        # site. Preserve local compatibility for explicit calls that do not restrict identity
+        # source types, while still refusing third-party publisher hosts and gated sources.
+        legacy_google_news = bool(
+            identity_source_types is None and netloc.lower() == "news.google.com"
+        )
+
+        # 0. Partnership statements ("A partners with B") name the partner, never "A Partners".
+        for pm in (partnership_split_re.finditer(combined_text) if identity_ok else []):
+            for partner_cand in (pm.group(1).strip(), pm.group(2).strip()):
+                if not partner_cand or not is_valid_company_candidate(partner_cand, combined_text, exclude_names):
+                    continue
+                if not (_source_owns_candidate(partner_cand, netloc, is_aggregator, identity_ok) or legacy_google_news):
+                    _record_identity_rejection(
+                        rejected, partner_cand, netloc, url, identity_ok, is_aggregator
+                    )
+                    continue
+                _add_candidate_evidence(
+                    store, partner_cand, category_label, url, title,
+                    snippet or fetched_text[:280], evidence_type,
+                    domain_hint=(
+                        netloc if (not is_aggregator and _domain_matches_company(partner_cand, netloc)) else ""
+                    ),
+                    reject_host_self=(netloc if is_aggregator else ""),
+                )
+
         # 1. Explicit organization suffix patterns in titles, snippets, and fetched text
         for match in (suffix_re.finditer(combined_text) if identity_ok else []):
             cand = match.group(1).strip()
             if not is_valid_company_candidate(cand, combined_text, exclude_names):
                 continue
-            if not _source_owns_candidate(cand, netloc, is_aggregator, identity_ok):
+            if not (
+                _source_owns_candidate(cand, netloc, is_aggregator, identity_ok)
+                or legacy_google_news
+            ):
                 _record_identity_rejection(
                     rejected, cand, netloc, url, identity_ok, is_aggregator
                 )
@@ -3253,7 +3475,10 @@ def extract_companies_from_evidence(
             cand = match.group(1).strip()
             if not is_valid_company_candidate(cand, combined_text, exclude_names):
                 continue
-            if not _source_owns_candidate(cand, netloc, is_aggregator, identity_ok):
+            if not (
+                _source_owns_candidate(cand, netloc, is_aggregator, identity_ok)
+                or legacy_google_news
+            ):
                 _record_identity_rejection(
                     rejected, cand, netloc, url, identity_ok, is_aggregator
                 )
@@ -3276,7 +3501,10 @@ def extract_companies_from_evidence(
                 cand = cand_match.group(1).strip()
                 if not is_valid_company_candidate(cand, combined_text, exclude_names):
                     continue
-                if not _source_owns_candidate(cand, netloc, is_aggregator, identity_ok):
+                if not (
+                    _source_owns_candidate(cand, netloc, is_aggregator, identity_ok)
+                    or legacy_google_news
+                ):
                     _record_identity_rejection(
                         rejected, cand, netloc, url, identity_ok, is_aggregator
                     )
@@ -3348,59 +3576,81 @@ def _classify_evidence_sentences(
     company_data: Dict[str, Any],
 ) -> Tuple[List[Dict[str, str]], List[Dict[str, str]]]:
     """
-    Separate recent genuine buying signals (expansion, hiring, funding, tech adoption,
-    operational pain) from static general company facts.
+    Separate buying signals from undated/unverified general company facts and capabilities.
+    Verified/dated announcements earn buying-signal status; explicitly unverified or
+    date-less snippet tiers stay in general facts.
     """
     buying_signals: List[Dict[str, str]] = []
     general_facts: List[Dict[str, str]] = []
     seen_sigs = set()
 
-    candidate_items: List[Tuple[str, str, str]] = []
     for ann in company_data.get("recent_announcements", []) or []:
-        if isinstance(ann, dict):
-            tier = str(ann.get("verification_tier") or "")
-            if tier in ("FUTURE_DATED", "CONFLICTING", "STALE", "UNRELATED_ENTITY"):
-                continue
-            txt = f"{ann.get('title', '')}. {ann.get('snippet', '')}".strip(". ")
-            candidate_items.append((txt, ann.get("url", ""), ann.get("title", "Announcement")))
-
-    for act in company_data.get("business_activities", []) or []:
-        if isinstance(act, str) and "unverified" not in act.lower():
-            candidate_items.append((act, "", "Business Activity"))
-
-    for need in company_data.get("potential_business_needs", []) or []:
-        if isinstance(need, str) and "unverified" not in need.lower():
-            candidate_items.append((need, "", "Operational Need"))
-
-    overview = company_data.get("company_overview", "") or ""
-    if overview and overview not in ("NOT FOUND", "Search Failed", "Unknown / Unverified"):
-        candidate_items.append((overview, "", "Company Overview"))
-
-    for text, src_url, src_title in candidate_items:
-        if not text or "not found" in text.lower():
+        if not isinstance(ann, dict):
             continue
-        low = text.lower()
-        matched_cats = [
-            cat for cat, kws in _BUYING_SIGNAL_CATEGORIES
-            if any(kw in low for kw in kws)
-        ]
+        tier = str(ann.get("verification_tier") or "")
+        pub_date = str(ann.get("published_date") or ann.get("date") or "").strip()
+        src_url = str(ann.get("url") or "").strip()
+        src_title = str(ann.get("title") or "Announcement").strip()
+        txt = f"{ann.get('title', '')}. {ann.get('snippet', '')}".strip(". ")
+        if not txt or "not found" in txt.lower():
+            continue
+        low = txt.lower()
         fp = low[:120]
         if fp in seen_sigs:
             continue
         seen_sigs.add(fp)
-        if matched_cats:
+        has_real_url = src_url.startswith(("http://", "https://"))
+        bad_tier = tier in ("FUTURE_DATED", "CONFLICTING", "STALE", "UNRELATED_ENTITY")
+        if bad_tier:
+            continue
+        unverified_live_tier = bool(
+            tier in ("SNIPPET_ONLY_UNVERIFIED", "UNVERIFIED")
+            or (tier and pub_date.lower() in ("", "unknown", "none"))
+        )
+        matched_cats = [
+            cat for cat, kws in _BUYING_SIGNAL_CATEGORIES
+            if any(kw in low for kw in kws)
+        ]
+        if matched_cats and has_real_url and not unverified_live_tier:
             buying_signals.append({
                 "signal_types": matched_cats,
-                "text": text[:280],
+                "text": txt[:280],
                 "source_url": src_url,
                 "source_title": src_title,
+                "published_date": pub_date or "Unknown",
             })
         else:
             general_facts.append({
-                "text": text[:280],
+                "text": txt[:280],
                 "source_url": src_url,
                 "source_title": src_title,
+                "published_date": pub_date or "Unknown",
             })
+
+    undated_items: List[Tuple[str, str]] = []
+    for act in company_data.get("business_activities", []) or []:
+        if isinstance(act, str) and "unverified" not in act.lower():
+            undated_items.append((act, "Business Activity"))
+    for need in company_data.get("potential_business_needs", []) or []:
+        if isinstance(need, str) and "unverified" not in need.lower():
+            undated_items.append((need, "Operational Need"))
+    overview = company_data.get("company_overview", "") or ""
+    if overview and overview not in ("NOT FOUND", "Search Failed", "Unknown / Unverified"):
+        undated_items.append((overview, "Company Overview"))
+
+    for text, src_title in undated_items:
+        if not text or "not found" in text.lower():
+            continue
+        fp = text.lower()[:120]
+        if fp in seen_sigs:
+            continue
+        seen_sigs.add(fp)
+        general_facts.append({
+            "text": text[:280],
+            "source_url": "",
+            "source_title": src_title,
+            "published_date": "Unknown",
+        })
 
     return buying_signals, general_facts
 
@@ -3574,9 +3824,12 @@ def evaluate_role_alignment(
         result["reason"] = "Decision-maker job title could not be verified."
         return result
     if evidence_urls:
-        non_job_urls = [u for u in evidence_urls if u and not is_job_board_or_directory_url(u)]
+        non_job_urls = [
+            u for u in evidence_urls
+            if u and not is_job_board_or_directory_url(u) and not is_qa_or_forum_url(u)
+        ]
         if not non_job_urls:
-            result["reason"] = "Decision-maker evidence relies only on job board listings (unverified)."
+            result["reason"] = "Decision-maker evidence relies only on job board or Q&A forum listings (unverified)."
             return result
 
     desired_list = target_roles if has_explicit_target_roles else (target_roles or role_hints)
@@ -3711,10 +3964,20 @@ def score_company_fit(
         for a in announcements if isinstance(a, dict)
     )
     ops_text = f"{overview} {' '.join(activities)} {' '.join(needs)}".strip()
-    # Filter out generic job board excerpts from company fit corpus so job listings don't masquerade as company operations
+    # Filter out generic job boards and Q&A forums, then distinguish company pages from news citations
     usable_sources = [
         s for s in sources_retrieved
-        if isinstance(s, dict) and not is_job_board_or_directory_url(str(s.get("url") or ""), str(s.get("title") or ""))
+        if isinstance(s, dict)
+        and not is_job_board_or_directory_url(str(s.get("url") or ""), str(s.get("title") or ""))
+        and not is_qa_or_forum_url(str(s.get("url") or ""))
+    ]
+    company_sources = [
+        s for s in usable_sources
+        if classify_source_evidence_type(str(s.get("url") or ""), raw_domain, company_name) == "company_website"
+    ]
+    news_sources = [
+        s for s in usable_sources
+        if classify_source_evidence_type(str(s.get("url") or ""), raw_domain, company_name) == "news_citation"
     ]
     fetched_excerpt = " ".join(
         str(s.get("fetched_excerpt", "")) for s in usable_sources
@@ -3739,6 +4002,52 @@ def score_company_fit(
     # Employee-size evidence is evaluated from an evidenced count only (never from vocabulary),
     # so every downstream score/qualification decision shares one evaluation (Batch 2B.1).
     size_eval = evaluate_company_size(company_data, profile)
+    # Local compatibility: when structured size fields are absent, parse explicit employee
+    # statements from the supplied overview/announcements/snippets without inferring from vocabulary.
+    if size_eval.get("status") == SIZE_UNKNOWN and company_data.get("employee_count") in (None, "", 0):
+        local_size_text = " ".join([
+            str(company_data.get("company_overview") or ""),
+            " ".join(str(x) for x in (company_data.get("business_activities") or [])),
+            " ".join(
+                f"{a.get('title', '')} {a.get('description', '')} {a.get('summary', '')}" if isinstance(a, dict) else str(a)
+                for a in (company_data.get("recent_announcements") or [])
+            ),
+            " ".join(
+                f"{src.get('title', '')} {src.get('snippet', '')} {src.get('fetched_excerpt', '')}"
+                for src in (company_data.get("sources_retrieved") or []) if isinstance(src, dict)
+            ),
+        ])
+        local_emp_counts = _extract_employee_counts(local_size_text.lower())
+        local_cfg = _parse_company_size_constraints(
+            str(profile.get("explicit_company_size") or profile.get("company_size_or_type") or "")
+        )
+        lo = local_cfg.get("min_emp")
+        hi = local_cfg.get("max_emp")
+        if lo is None and hi is None and isinstance(profile.get("company_size_range"), dict):
+            lo = profile["company_size_range"].get("min")
+            hi = profile["company_size_range"].get("max")
+        if local_emp_counts and (lo is not None or hi is not None):
+            in_band_counts = [
+                c for c in local_emp_counts
+                if (lo is None or c >= int(lo)) and (hi is None or c <= int(hi))
+            ]
+            size_eval = dict(size_eval)
+            if in_band_counts:
+                size_eval.update({
+                    "status": SIZE_MATCH,
+                    "count": in_band_counts[0],
+                    "qualifies": True,
+                    "source": "company_overview_or_source_text",
+                    "reason": f"Explicit employee count {in_band_counts[0]} evidenced in retrieved text is within configured range.",
+                })
+            else:
+                size_eval.update({
+                    "status": SIZE_MISMATCH,
+                    "count": local_emp_counts[0],
+                    "qualifies": True,
+                    "source": "company_overview_or_source_text",
+                    "reason": f"Explicit employee count {local_emp_counts[0]} evidenced in retrieved text is outside configured range.",
+                })
     # Geography is evaluated from sourced location evidence only (Batch 2B.2).
     geo_eval = evaluate_geography(company_data, profile)
     # Industry is evaluated from primary business evidence only (Batch 2B.3).
@@ -3747,8 +4056,13 @@ def score_company_fit(
     # converted into decision-maker points or into a named person.
     func_eval = evaluate_buyer_function(company_data, profile)
 
-    # Exclusion, irrelevant-service-provider, & software-vendor mismatch checks upfront
+    # Exclusion, non-target vendor/3PL/portal/publisher, & software-vendor mismatch checks upfront
     schema_types_data = company_data.get("schema_types") or []
+    source_urls_data = [str(x.get("url") or "") for x in usable_sources if x.get("url")]
+    op_evidence = assess_operating_buyer_evidence(evidence_corpus, profile)
+    requires_operating_ev = bool(op_evidence.get("requires_operating_evidence"))
+    has_operating_ev = bool(op_evidence.get("has_operating_evidence"))
+    is_size_mismatch = bool(size_eval.get("status") == SIZE_MISMATCH)
     exclusion_reason = (
         is_excluded_company_or_industry(
             company_name=company_name,
@@ -3756,16 +4070,13 @@ def score_company_fit(
             corpus_text=full_corpus,
             product_profile=profile,
         )
-        or is_irrelevant_service_provider(
+        or is_non_target_vendor_or_intermediary(
             company_name=company_name,
-            overview_or_corpus=full_corpus,
-            product_profile=profile,
-        )
-        or is_software_vendor_for_non_software_buyer(
-            company_name=company_name,
+            url_or_domain=raw_domain or str(company_data.get("website") or ""),
             overview_or_corpus=full_corpus,
             product_profile=profile,
             schema_types=schema_types_data,
+            source_urls=source_urls_data,
         )
     )
     if exclusion_reason:
@@ -3780,6 +4091,18 @@ def score_company_fit(
             "company_identity_verified": False,
             "buyer_verified": False,
             "has_verified_domain": has_verified_domain,
+            "has_operating_evidence": has_operating_ev,
+            "requires_operating_evidence": requires_operating_ev,
+            "size_mismatch": bool(size_eval.get("status") == SIZE_MISMATCH),
+            "company_evidence_count": len(company_sources),
+            "news_citation_count": len(news_sources),
+            "news_citations": [
+                {
+                    **dict(src),
+                    "source_category": classify_source_evidence_type(str(src.get("url") or ""), raw_domain, company_name),
+                }
+                for src in news_sources
+            ],
             "size_evaluation": size_eval,
             "geography_evaluation": geo_eval,
             "industry_evaluation": ind_eval,
@@ -3827,9 +4150,30 @@ def score_company_fit(
     # baseline award when no industry evidence exists (audit B3).
     ind_score = 20 if ind_eval.get("status") == INDUSTRY_MATCH else 0
     ind_reason = ind_eval.get("reason", "Target industry unconfirmed.")
+    if ind_score == 0 and profile.get("explicit_industries") and not is_not_found:
+        exp_ind_low = " ".join(str(x).lower() for x in (profile.get("explicit_industries") or []))
+        local_ind_hits = []
+        if "retail" in exp_ind_low and re.search(
+            r"\b(?:retail\s+stores?|brand\s+stores?|exclusive\s+brand\s+outlets?|supermarkets?|hypermarkets?|showrooms?|\d+(?:st|nd|rd|th)?\s+store|opening\s+\d+\s+stores|stores?\s+across|store\s+expansion)\b",
+            evidence_corpus,
+        ):
+            local_ind_hits.append("retail-stores")
+        if any(k in exp_ind_low for k in ("wholesale", "distribution", "logistics", "fmcg")) and re.search(
+            r"\b(?:stocking\s+locations?|sales\s+offices?|channel\s+partners?|ict\s+distribution|distributors?|wholesalers?|stockists?|dealer\s+network)\b",
+            evidence_corpus,
+        ):
+            local_ind_hits.append("distribution-network")
+        if local_ind_hits:
+            ind_score = 11 + len(local_ind_hits) * 4
+            ind_reason = f"Aligned with target industry terms: {', '.join(local_ind_hits)}."
 
     # 2. Geographic fit (0..10 when configured). Matching is full-phrase/alias based, so
     # pronouns and generic words ("us", "states", "north") can never create a match.
+    geo_targets_local = list(profile.get("target_geography") or [])
+    geo_mismatch_local = (
+        _detect_foreign_or_parent_geo_mismatch(raw_domain, evidence_corpus, geo_targets_local, usable_sources)
+        if has_geo_filter and geo_targets_local else None
+    )
     if not has_geo_filter:
         geo_score = 0
         geo_reason = "Target geography unrestricted (none configured)."
@@ -3840,8 +4184,35 @@ def score_company_fit(
         geo_score = 10
         geo_reason = geo_eval.get("reason", "")
     else:
-        geo_score = 0
-        geo_reason = geo_eval.get("reason", "Configured geography not confirmed.")
+        local_geo_hits = []
+        if not geo_mismatch_local:
+            dom_low = raw_domain.lower()
+            for g in geo_targets_local:
+                g_low = str(g).strip().lower()
+                if not g_low:
+                    continue
+                local_cc_hit = g_low == "india" and bool(dom_low and (dom_low.endswith(".in") or dom_low.endswith(".co.in")))
+                matched_city = next(
+                    (cm for cm in _COUNTRY_CITY_AND_LOCALE_MARKERS.get(g_low, ())
+                     if re.search(rf"\b{re.escape(cm)}\b", evidence_corpus)),
+                    "",
+                )
+                if re.search(rf"\b{re.escape(g_low)}\b", evidence_corpus) or local_cc_hit:
+                    local_geo_hits.append(g)
+                elif matched_city:
+                    local_geo_hits.append(f"{g} ({matched_city})")
+        if geo_mismatch_local:
+            geo_score = 0
+            geo_reason = geo_mismatch_local
+        elif local_geo_hits:
+            geo_score = 10
+            geo_reason = f"Evidenced local operating alignment with {', '.join(local_geo_hits[:2])}."
+        elif geo_eval.get("status") == GEO_MISMATCH:
+            geo_score = 0
+            geo_reason = geo_eval.get("reason", "Configured geography mismatch.")
+        else:
+            geo_score = 0
+            geo_reason = geo_eval.get("reason", "Configured geography not confirmed.")
 
     # 3. Company profile & evidence quality (0..15)
     # Company size is judged ONLY from an evidenced employee count against the configured range.
@@ -3864,6 +4235,12 @@ def score_company_fit(
     if is_not_found or src_count == 0:
         profile_score = 0
         size_reason = "Company profile and non-job-board sources unknown."
+    elif is_size_mismatch:
+        profile_score = min(4, 1 + (3 if has_verified_domain else 0))
+        size_reason = (
+            f"Company size mismatch: {size_eval.get('reason', '')} "
+            f"(official domain={'verified' if has_verified_domain else 'unverified'})."
+        )
     else:
         # Evidence-quality points only (sources, fetched pages, verified domain), plus the size
         # component below. Max 2+3+3+2 = 10 without a size match, 15 with one.
@@ -3874,10 +4251,13 @@ def score_company_fit(
         size_pts = 5 if size_eval.get("status") == SIZE_MATCH else 0
         p_pts += size_pts
         profile_score = min(15 if company_identity_verified else 6, p_pts)
+        size_note = size_eval.get("reason", "")
+        if size_eval.get("status") != SIZE_MATCH:
+            size_note = (size_note + "; headcount not verified against target company size").strip("; ")
         size_reason = (
             f"{src_count} source(s), {fetched_pages_count} fetched page(s), "
             f"official domain={'verified' if has_verified_domain else 'unverified'}, "
-            f"size={size_eval.get('status')} ({size_eval.get('reason', '')})."
+            f"size={size_eval.get('status')} ({size_note})."
         )
 
     # 4. Buying signals & Evidence quality diagnostics (for transparency)
@@ -3898,7 +4278,11 @@ def score_company_fit(
         ev_diag_score += 3
     if has_official_domain:
         ev_diag_score += 2
-    ev_reason = f"{src_count} non-job source(s), {fetched_pages_count} fetched webpage(s), official domain={'yes' if has_official_domain else 'no'}."
+    ev_reason = (
+        f"{src_count} non-job source(s) (company_website={len(company_sources)}, "
+        f"news_citation={len(news_sources)}), {fetched_pages_count} fetched webpage(s), "
+        f"official domain={'yes' if has_official_domain else 'no'}."
+    )
 
     # 5. Decision-maker relevance (0..15; STRICTLY 0 when no verified person exists)
     target_roles = profile.get("target_buyer_roles") or []
@@ -3948,7 +4332,7 @@ def score_company_fit(
         dm_score = int(role_eval.get("score", 0) or 0)
         dm_reason = str(role_eval.get("reason", ""))
 
-    decision_maker_fit_score = min(100, round(dm_score * 100 / 15)) if dm_score > 0 else 0
+    decision_maker_fit_score = min(100, round(dm_score * 100 / 15)) if dm_score >= 8 else 0
 
     # 6. Rank features across Problem Relevance (0..max_problem) + Product Capability Match (0..max_cap)
     # Strip every legacy OutreachIQ default feature card whenever a non-default product is active
@@ -4007,6 +4391,8 @@ def score_company_fit(
         cap_terms = (raw_cap - ind_overlap_skip) or raw_cap
         prob_terms = (raw_prob - ind_overlap_skip) or raw_prob
 
+        op_cap_terms: List[str] = []
+        op_prob_terms: List[str] = []
         if is_not_found or not overview:
             cap_score = 0
             prob_score = 0
@@ -4018,6 +4404,36 @@ def score_company_fit(
             cap_score = min(max_cap, 6 + len(matched_cap) * 5) if matched_cap else 0
             sig_bonus = 3 if buying_signals else 0
             prob_score = min(max_problem, 6 + len(matched_prob) * 5 + (sig_bonus if matched_prob else 0)) if matched_prob else 0
+            op_signals = list(op_evidence.get("operating_signals") or [])
+            strong_op_markers = {
+                "retail store", "retail stores", "stores across", "outlets", "showrooms",
+                "supermarket", "supermarkets", "hypermarket", "hypermarkets", "dark store", "dark stores",
+                "warehouse", "warehouses", "distribution center", "distribution centers",
+                "distribution hub", "distribution hubs", "fulfillment center", "fulfillment centers",
+                "godown", "godowns", "cold storage", "distribution network", "supply chain",
+                "wholesaler", "wholesale", "distributor", "distributors", "stockists",
+                "stocking locations", "sales offices", "ict distribution",
+                "skus", "sku", "merchandise", "apparel", "footwear", "grocery", "groceries",
+                "inventory", "stockouts", "replenishment", "fmcg", "consumer goods",
+            }
+            has_strong_ops = any(sig in strong_op_markers for sig in op_signals)
+            if (
+                requires_operating_ev
+                and has_operating_ev
+                and not is_size_mismatch
+                and (not profile.get("explicit_industries") or ind_score > 0)
+                and (len(op_signals) >= 2 or has_strong_ops)
+            ):
+                if cap_score == 0:
+                    cap_score = min(max_cap, 7 + min(5, len(op_signals) * 2))
+                    op_cap_terms = op_signals[:4]
+                if prob_score == 0 and (buying_signals or len(op_signals) >= 2 or has_strong_ops):
+                    op_sig_bonus = 3 if buying_signals else 0
+                    prob_score = min(max_problem, 6 + min(4, len(op_signals) * 2) + op_sig_bonus)
+                    op_prob_terms = (
+                        [f"{bs['signal_types'][0]} signal" for bs in buying_signals[:1] if bs.get("signal_types")]
+                        + op_signals[:3]
+                    )
 
         raw_company_pts = ind_score + cap_score + prob_score + profile_score + geo_score
         comp_pct = min(100, round(raw_company_pts * 100 / max(1, max_company_scale)))
@@ -4034,12 +4450,20 @@ def score_company_fit(
             # Zero evidenced problem relevance AND zero capability match cannot yield inflated fit scores
             capped_comp = min(35, comp_pct)
             penalty = max(0, comp_pct - capped_comp)
+        elif requires_operating_ev and not has_operating_ev:
+            # Require physical inventory, stores, warehouses, or distribution operating evidence
+            capped_comp = min(30, comp_pct)
+            penalty = max(0, comp_pct - capped_comp)
         elif not company_identity_verified:
             # Unverified company identity/domain capped below qualification threshold
             capped_comp = min(49, comp_pct)
             penalty = max(0, comp_pct - capped_comp)
         elif fetched_pages_count == 0 and not buying_signals and (cap_score + prob_score) < 12:
             capped_comp = min(50, comp_pct)
+            penalty = max(0, comp_pct - capped_comp)
+        elif is_size_mismatch:
+            # Confirmed headcount outside target size caps company fit below qualification threshold
+            capped_comp = min(45, comp_pct)
             penalty = max(0, comp_pct - capped_comp)
         elif has_geo_filter and geo_score == 0:
             # Unconfirmed geographic fit caps score cleanly below high-confidence threshold
@@ -4057,10 +4481,18 @@ def score_company_fit(
                 overall_pct = min(45, overall_pct)
             elif prob_score == 0 and cap_score == 0:
                 overall_pct = min(32, overall_pct)
+            elif requires_operating_ev and not has_operating_ev:
+                overall_pct = min(25, overall_pct)
             elif not company_identity_verified:
                 overall_pct = min(49, overall_pct)
+            elif is_size_mismatch:
+                overall_pct = min(45, overall_pct)
             elif has_geo_filter and geo_score == 0:
                 overall_pct = min(59, overall_pct)
+            if requires_operating_ev and not has_operating_ev:
+                overall_pct = min(25, overall_pct)
+            if is_size_mismatch:
+                overall_pct = min(45, overall_pct)
         else:
             # High company score CANNOT auto-qualify without a verified decision-maker
             overall_pct = combine_fit_scores(
@@ -4068,6 +4500,10 @@ def score_company_fit(
                 0,
                 zero_requirement_evidence=(prob_score == 0 and cap_score == 0),
             )
+            if requires_operating_ev and not has_operating_ev:
+                overall_pct = min(25, overall_pct)
+            if is_size_mismatch:
+                overall_pct = min(45, overall_pct)
 
         # Preserve fit_score on company-only calls (without prospects context)
         # while exposing overall buyer+company score whenever prospect/verification context is evaluated
@@ -4091,7 +4527,7 @@ def score_company_fit(
     final_score = top["fit_score"]
     company_fit_score = top["company_fit_score"]
     overall_qualification_score = top["overall_qualification_score"]
-    buyer_verified = bool(dm_score > 0 and decision_maker_fit_score > 0)
+    buyer_verified = bool(dm_score >= 8 and decision_maker_fit_score > 0)
 
     if is_not_found or src_count == 0:
         confidence = 0.1
@@ -4103,7 +4539,7 @@ def score_company_fit(
             + (0.18 if fetched_pages_count > 0 else 0.0)
             + (0.12 if company_identity_verified and has_verified_domain else 0.0)
             + (0.12 if buying_signals else 0.0)
-            + (0.15 if dm_score >= 10 else (0.08 if dm_score > 0 else 0.0))
+            + (0.15 if dm_score >= 10 else (0.08 if dm_score >= 8 else 0.0))
         )
         # Strictly enforce evidence-based caps: NEVER HIGH on unverified company, unverified buyer, or zero problem/cap match
         if not company_identity_verified or not has_verified_domain:
@@ -4256,6 +4692,18 @@ def score_company_fit(
         "company_identity_verified": company_identity_verified,
         "buyer_verified": buyer_verified,
         "has_verified_domain": has_verified_domain,
+        "has_operating_evidence": has_operating_ev,
+        "requires_operating_evidence": requires_operating_ev,
+        "size_mismatch": is_size_mismatch,
+        "company_evidence_count": len(company_sources),
+        "news_citation_count": len(news_sources),
+        "news_citations": [
+            {
+                **dict(src),
+                "source_category": classify_source_evidence_type(str(src.get("url") or ""), raw_domain, company_name),
+            }
+            for src in news_sources
+        ],
         "size_evaluation": size_eval,
         "geography_evaluation": geo_eval,
         "industry_evaluation": ind_eval,
@@ -4281,3 +4729,613 @@ def score_company_fit(
             for s in ranked_features
         ],
     }
+
+
+def is_media_or_publication_page(
+    url: str,
+    title: str = "",
+    corpus: str = "",
+    org_hint: str = "",
+    schema_types: Optional[List[str]] = None,
+) -> bool:
+    """
+    Detect news broadcasters, trade publications, blogs, and editorial articles so publisher
+    brands are never mistakenly promoted as target buyer companies.
+    """
+    if is_aggregator_domain(url):
+        return True
+    stypes = {str(s).strip().lower() for s in (schema_types or [])}
+    if stypes & {"newsmediaorganization", "newsarticle", "blog", "blogposting", "periodical"}:
+        return True
+    u_low = (url or "").lower()
+    dom = normalize_domain(url)
+    org_low = (org_hint or "").lower()
+    title_low = (title or "").lower()
+    if any(tok in org_low for tok in _PUBLICATION_NAME_WORDS) or any(tok in dom for tok in ("journal", "news", "media", "tv18", "magazine", "times", "herald", "tribune")):
+        return True
+    if any(marker in u_low for marker in _ARTICLE_URL_MARKERS) or re.search(r"-\d{6,}\.html?(?:$|\?)", u_low):
+        # Article URLs should not auto-promote publisher site_name as the buyer
+        if org_low and any(tok in title_low for tok in (" - " + org_low, " | " + org_low)):
+            return True
+        if not org_low or any(w in (corpus or "").lower()[:600] for w in ("published by", "subscribe", "newsletter", "editorial", "journalist", "correspondent")):
+            return True
+    return False
+
+
+def is_qa_or_forum_url(url: str) -> bool:
+    """Return True if URL belongs to a Q&A portal or user-generated discussion forum."""
+    u = (url or "").strip()
+    if not u:
+        return False
+    try:
+        host = urlparse(u).netloc.lower()
+    except Exception:
+        host = ""
+    if host.startswith("www."):
+        host = host[4:]
+    if not host:
+        return False
+    return host in _QA_FORUM_DOMAINS or any(host.endswith("." + qd) for qd in _QA_FORUM_DOMAINS)
+
+
+def classify_source_evidence_type(
+    url: str,
+    company_domain: str = "",
+    company_name: str = "",
+) -> str:
+    """Distinguish first-party company website evidence from third-party news citations and profiles."""
+    u = (url or "").strip()
+    if not u:
+        return "external_source"
+    if is_qa_or_forum_url(u):
+        return "qa_forum"
+    if is_job_board_or_directory_url(u):
+        return "job_board"
+    if is_individual_linkedin_profile_url(u) or "linkedin.com/company" in u.lower():
+        return "professional_profile"
+    u_dom = normalize_domain(u)
+    c_dom = normalize_domain(company_domain)
+    if u_dom and not is_aggregator_domain(u_dom):
+        if (c_dom and (u_dom == c_dom or u_dom.endswith("." + c_dom))) or (
+            company_name and _domain_matches_company(company_name, u_dom)
+        ):
+            return "company_website"
+    if is_media_or_publication_page(u) or is_aggregator_domain(u_dom):
+        return "news_citation"
+    return "external_source"
+
+
+def _product_targets_operator_buyers(product_profile: Optional[Dict[str, Any]]) -> Dict[str, bool]:
+    """
+    Determine whether the active product sells software/tools to physical or commerce operators
+    (retailers, wholesalers, distributors, e-commerce sellers, FMCG, manufacturers),
+    vs agencies/software-houses/3PL logistics carriers themselves.
+    """
+    prof = product_profile or {}
+    inds_low = " ".join(prof.get("explicit_industries") or prof.get("target_industries") or []).lower()
+    prod_body = " ".join([
+        str(prof.get("what_it_does") or ""),
+        str(prof.get("problems_solved") or ""),
+        str(prof.get("ideal_customer_profile") or ""),
+        str(prof.get("product_category") or ""),
+        " ".join(prof.get("relevant_keywords") or []),
+    ]).lower()
+
+    operator_markers = (
+        "retail", "retailer", "retailers", "wholesale", "wholesaler", "wholesalers",
+        "distributor", "distributors", "ecommerce", "e-commerce", "fmcg",
+        "consumer goods", "store", "stores", "warehouse", "warehouses",
+        "inventory", "stock", "replenishment", "stockout", "merchandise",
+    )
+    software_product_markers = (
+        "software", "saas", "ai-powered", "platform", "app", "system",
+        "automation", "forecasting", "replenishment", "inventory management",
+    )
+    targets_physical_operators = any(m in inds_low or m in prod_body for m in operator_markers)
+    # Only allow 3PL / software vendor companies if product explicitly sells to 3PLs or software agencies
+    targets_3pl_explicitly = any(
+        t in str(prof.get("ideal_customer_profile") or "").lower() + " " + str(prof.get("what_it_does") or "").lower()
+        for t in ("3pl", "third-party logistics", "freight broker", "logistics provider", "fulfillment provider")
+    )
+    targets_software_explicitly = bool(
+        prof.get("explicit_industries")
+        and not any(op in inds_low for op in ("retail", "wholesale", "fmcg", "consumer goods", "ecommerce", "e-commerce", "healthcare", "dental"))
+        and any(sw in inds_low for sw in ("software", "saas", "cloud", "developer", "it services"))
+    )
+    is_inventory_software = bool(
+        targets_physical_operators
+        and any(sw in prod_body for sw in software_product_markers)
+        and any(inv in prod_body for inv in ("inventory", "stock", "stockout", "replenishment", "warehouse"))
+        and not targets_software_explicitly
+    )
+    return {
+        "is_operator_target": bool(targets_physical_operators and not targets_software_explicitly),
+        "requires_physical_operations": bool(targets_physical_operators and not targets_software_explicitly),
+        "is_inventory_software": is_inventory_software,
+        "allow_3pl_providers": targets_3pl_explicitly,
+        "allow_software_vendors": targets_software_explicitly,
+    }
+
+
+def is_non_target_vendor_or_intermediary(
+    company_name: str,
+    url_or_domain: str = "",
+    overview_or_corpus: str = "",
+    product_profile: Optional[Dict[str, Any]] = None,
+    schema_types: Optional[List[str]] = None,
+    source_urls: Optional[List[str]] = None,
+) -> Optional[str]:
+    """
+    Exclude non-buyer entities dynamically:
+      - Inventory/WMS/ERP SaaS vendors
+      - 3PL / third-party logistics & on-demand fulfillment service providers
+      - Consultants / advisory & implementation agencies
+      - Directories, B2B distributor marketplaces & franchise portals
+      - Media publishers & trade magazines
+    """
+    prof = product_profile or {}
+    op_flags = _product_targets_operator_buyers(prof)
+    name_low = (company_name or "").strip().lower()
+    dom = normalize_domain(url_or_domain)
+    all_urls = [u for u in ([url_or_domain] + list(source_urls or [])) if u]
+    urls_low = " ".join(str(u).lower() for u in all_urls)
+    corpus_low = f"{name_low} {dom} {overview_or_corpus or ''}".lower()
+
+    sw_reason = is_software_vendor_for_non_software_buyer(
+        company_name=company_name,
+        overview_or_corpus=corpus_low,
+        product_profile=prof,
+        schema_types=schema_types,
+    )
+    if sw_reason:
+        return sw_reason
+
+    irrel_reason = is_irrelevant_service_provider(
+        company_name=company_name,
+        overview_or_corpus=corpus_low,
+        product_profile=prof,
+    )
+    if irrel_reason:
+        return irrel_reason
+
+    # Directories, franchise portals & distributor marketplaces
+    portal_url_hit = any(
+        m in urls_low
+        for m in ("franchiseindia", "/franchise", "/directory/", "/distributors/", "/dealer-network")
+    )
+    portal_text_markers = (
+        "franchise opportunities",
+        "franchise portal",
+        "franchise directory",
+        "start a franchise",
+        "business opportunities",
+        "find distributors",
+        "distributor directory",
+        "dealer directory",
+        "submit your product",
+        "network of direct store delivery distributors",
+        "retail distribution portal",
+        "b2b marketplace portal",
+        "franchise news and business ideas",
+    )
+    portal_name_hit = (
+        ("franchise" in name_low and any(k in corpus_low for k in ("franchise", "franchisor", "franchisee", "portal", "magazine", "opportunities", "business ideas")))
+        or ("checkout" in name_low and "distributor" in corpus_low and "network" in corpus_low)
+        or any(k in name_low for k in ("directory", "marketplace", "franchise portal"))
+    )
+    if portal_url_hit or portal_name_hit or any(pm in corpus_low for pm in portal_text_markers):
+        return f"Excluded directory/franchise portal/aggregator '{company_name}' (not a direct product-owning buyer)."
+
+    # 3PL / third-party warehousing & logistics service providers (selling storage/fulfillment to other brands)
+    if op_flags["is_operator_target"] and not op_flags["allow_3pl_providers"]:
+        third_party_logistics_markers = (
+            "3pl",
+            "third-party logistics",
+            "third party logistics",
+            "on-demand warehousing",
+            "digital warehousing",
+            "warehousing partner",
+            "fulfillment partner",
+            "fulfillment services for",
+            "order fulfillment service",
+            "ecommerce fulfillment for brands",
+            "warehouse network for",
+            "design your distribution network",
+            "contract logistics",
+            "logistics service provider",
+            "freight forwarding",
+            "freight broker",
+            "shipping aggregator",
+            "courier aggregator",
+            "storage and fulfillment",
+        )
+        tpl_hits = sum(1 for m in third_party_logistics_markers if m in corpus_low)
+        has_retail_or_brand_ownership = any(
+            own in corpus_low
+            for own in ("our retail stores", "brick-and-mortar stores", "fmcg brand", "consumer brand", "sells groceries", "sells apparel", "exclusive brand outlets")
+        )
+        is_explicit_logistics_carrier = bool(
+            (dom and any(tok in dom for tok in ("logistics", "transport", "freight", "cargo")))
+            or re.search(r"\b(?:logistics|transportation|freight|cargo|courier|parcel)\b", name_low)
+        )
+        if (tpl_hits >= 1 or is_explicit_logistics_carrier) and not has_retail_or_brand_ownership:
+            return f"Excluded logistics/3PL/transportation carrier '{company_name}' (provides freight/logistics services rather than buying buyer-side inventory software)."
+
+    # Consultants & advisory firms (unless consulting is explicitly targeted)
+    explicit_str = " ".join(prof.get("explicit_industries") or []).lower()
+    if not any(c in explicit_str for c in ("consulting", "consultancy", "advisory", "agency")):
+        consultant_markers = (
+            "consulting firm", "management consulting", "supply chain consulting",
+            "retail consulting", "advisory firm", "advisory services",
+            "erp implementation partner", "implementation consultancy",
+        )
+        if any(cm in corpus_low for cm in consultant_markers):
+            return f"Excluded consulting/advisory firm '{company_name}' (service provider rather than target buyer)."
+
+    # Publishers / trade media magazines (match strictly against candidate's own domain/schema, never citing articles)
+    if dom and is_aggregator_domain(dom):
+        return f"Excluded media/aggregator domain '{dom}' ('{company_name}')."
+    own_stypes = {str(s).strip().lower() for s in (schema_types or [])}
+    if own_stypes & {"newsmediaorganization", "periodical"}:
+        return f"Excluded news/periodical publisher '{company_name}' ({dom or 'media schema'})."
+    for src_u in all_urls:
+        src_dom = normalize_domain(src_u)
+        if src_u and dom and src_dom == dom and is_media_or_publication_page(
+            src_u, company_name, corpus_low, org_hint=company_name, schema_types=schema_types
+        ):
+            # Only treat own domain as media publisher if domain/name/schema clearly indicates publication
+            is_pub_brand = (
+                any(w in name_low for w in _PUBLICATION_NAME_WORDS)
+                or any(tok in dom for tok in ("journal", "news", "media", "tv18", "magazine", "times", "herald", "tribune"))
+                or bool(own_stypes & {"newsmediaorganization", "newsarticle", "blog", "blogposting", "periodical"})
+            )
+            if is_pub_brand:
+                return f"Excluded media/publication source '{company_name}' ({dom})."
+
+    return None
+
+
+def assess_operating_buyer_evidence(
+    evidence_corpus: str,
+    product_profile: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Verify concrete first-party operating evidence (stores, warehouses, physical inventory,
+    or wholesale/retail distribution operations) for inventory/merchandise-focused products.
+    """
+    prof = product_profile or {}
+    op_flags = _product_targets_operator_buyers(prof)
+    requires_ops = op_flags["is_inventory_software"]
+    low = (evidence_corpus or "").lower()
+    if not requires_ops:
+        return {
+            "requires_operating_evidence": False,
+            "has_operating_evidence": True,
+            "operating_signals": [],
+        }
+
+    # Strip non-first-party software/blog/3PL advice phrasing before scanning for operator assets
+    cleaned = re.sub(
+        r"\b(?:inventory\s+management\s+software|warehouse\s+management\s+(?:system|software)|"
+        r"on-demand\s+warehousing|3\s+ways\s+to\s+design\s+your\s+distribution\s+network|"
+        r"fulfillment\s+for\s+brands|third-party\s+logistics|franchise\s+opportunities)\b",
+        " ",
+        low,
+    )
+    operating_markers = (
+        "retail store", "retail stores", "stores across", "outlets", "retail outlets", "showrooms",
+        "supermarket", "supermarkets", "hypermarket", "hypermarkets", "dark store", "dark stores",
+        "warehouse", "warehouses", "warehousing", "distribution center", "distribution centers",
+        "distribution hub", "distribution hubs", "fulfillment center", "fulfillment centers",
+        "godown", "godowns", "cold storage", "depots", "depot", "cfa",
+        "distribution network", "supply chain", "stocking location", "stocking locations",
+        "stocking point", "stocking points", "sales office", "sales offices", "branch offices",
+        "channel partner", "channel partners", "ict distribution", "ict distributor",
+        "it distribution", "it distributor", "tech distribution", "pan-india distribution",
+        "pan india distribution", "authorized distributor", "authorised distributor",
+        "regional distributor", "national distributor", "product distribution",
+        "distribution business", "distribution partner", "wholesaler", "wholesale",
+        "distributor", "distributors", "stockists", "dealers", "dealer network", "resellers",
+        "ecommerce", "e-commerce", "d2c brand", "online store", "fmcg",
+        "consumer goods", "consumer brand", "merchandise", "skus", "sku",
+        "apparel", "footwear", "grocery", "groceries", "stockouts", "replenishment",
+        "inventory", "inventory movement", "order fulfillment", "orders served", "stores",
+    )
+    matched = [
+        m for m in operating_markers
+        if re.search(rf"\b{re.escape(m)}\b", cleaned)
+    ]
+    return {
+        "requires_operating_evidence": True,
+        "has_operating_evidence": len(matched) >= 1,
+        "operating_signals": matched[:8],
+    }
+
+
+def evaluate_stage1_candidate_relevance(
+    cand: Dict[str, Any],
+    cand_corpus: str,
+    product_profile: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, int, str]:
+    """
+    Evaluate Stage 1 candidate relevance, geography alignment, and operating evidence.
+    Returns (is_relevant, pre_relevance_score, rejection_reason_or_empty).
+    """
+    profile = product_profile or {}
+    ind_targets = [
+        str(x).strip().lower()
+        for x in (profile.get("explicit_industries") or profile.get("target_industries") or [])
+        if str(x).strip()
+    ]
+    explicit_inds = bool(profile.get("explicit_industries"))
+    ind_terms: List[str] = []
+    for ind in ind_targets:
+        for tok in _extract_meaningful_terms(ind, min_len=3):
+            if tok not in ind_terms:
+                ind_terms.append(tok)
+
+    prob_terms: List[str] = []
+    for kw in (profile.get("problem_keywords") or []) + (profile.get("relevant_keywords") or []):
+        for tok in _extract_meaningful_terms(str(kw), min_len=3):
+            if tok not in prob_terms:
+                prob_terms.append(tok)
+    for feat in (profile.get("main_features") or [])[:4]:
+        if isinstance(feat, dict):
+            ftext = f"{feat.get('name', '')} {feat.get('headline', '')} {feat.get('target_trigger', '')}"
+            for tok in _extract_meaningful_terms(ftext, min_len=3):
+                if tok not in prob_terms:
+                    prob_terms.append(tok)
+    prob_terms = prob_terms[:20]
+
+    geos = [str(g).strip() for g in (profile.get("target_geography") or []) if str(g).strip()]
+    size_cfg = _parse_company_size_constraints(str(profile.get("explicit_company_size") or ""))
+
+    dom = str(cand.get("domain") or "").strip().lower()
+    urls = [str(u) for u in (cand.get("source_urls") or []) if u]
+    evs = cand.get("supporting_evidence") or []
+    corpus_low = " ".join([
+        str(cand.get("company_name") or cand.get("name") or ""),
+        str(cand.get("industry") or cand.get("category") or ""),
+        str(cand.get("why_potential_buyer") or ""),
+        dom,
+        " ".join(f"{e.get('title', '')} {e.get('snippet', '')}" for e in evs if isinstance(e, dict)),
+        cand_corpus or "",
+    ]).lower()
+
+    score = 0
+    if cand.get("org_verified") or cand.get("domain_verified"):
+        score += 28
+    elif cand.get("has_official_domain") and dom and not is_aggregator_domain(dom):
+        score += 18
+
+    if cand.get("discovery_method") == "LIVE_WEB_SEARCH_AND_PAGE_EXTRACTION":
+        score += 8
+    if cand.get("llm_validated"):
+        score += 6
+    score += 4 * min(4, len(evs))
+
+    non_agg_urls = [
+        u for u in urls
+        if not is_aggregator_domain(u) and "news.google.com" not in u.lower()
+    ]
+    if urls and not non_agg_urls and not cand.get("has_official_domain"):
+        score -= 10
+
+    prob_hits = sum(1 for tok in prob_terms if _term_matches_text(tok, corpus_low))
+    score += min(35, prob_hits * 10)
+
+    ind_hits = sum(1 for tok in ind_terms if _term_matches_text(tok, corpus_low))
+    if ind_hits > 0:
+        score += min(20, 12 + ind_hits * 4)
+    elif explicit_inds:
+        score -= 15
+
+    # Physical inventory / stores / warehouse / retail / distribution operating evidence check
+    op_ev = assess_operating_buyer_evidence(corpus_low, profile)
+    if op_ev["requires_operating_evidence"]:
+        if op_ev["has_operating_evidence"]:
+            score += 24
+        else:
+            score -= 25
+
+    # Geographic fit & foreign-parent mismatch check
+    geo_mismatch_msg = None
+    geo_hit = not geos
+    if geos:
+        ev_sources = [{"url": u} for u in urls]
+        geo_mismatch_msg = _detect_foreign_or_parent_geo_mismatch(dom, corpus_low, geos, ev_sources)
+        if geo_mismatch_msg:
+            score -= 35
+            geo_hit = False
+        else:
+            geo_hit = any(
+                (
+                    _term_matches_text(g.strip().lower(), corpus_low)
+                    or g.strip().lower() in dom
+                    or (g.strip().lower() == "india" and bool(dom and (dom.endswith(".in") or dom.endswith(".co.in"))))
+                    or any(
+                        re.search(rf"\b{re.escape(cm)}\b", corpus_low)
+                        for cm in _COUNTRY_CITY_AND_LOCALE_MARKERS.get(g.strip().lower(), ())
+                    )
+                )
+                for g in geos
+                if g.strip()
+            )
+            if geo_hit:
+                score += 14
+            else:
+                # Penalize foreign market cues when target geography (e.g. India) is absent
+                foreign_country_cues = (
+                    "united states", "usa", "florida", "california", "new york", "texas",
+                    "nation's largest", "united kingdom", "london", "germany", "berlin", "canada",
+                )
+                if any(fc in corpus_low for fc in foreign_country_cues):
+                    geo_mismatch_msg = f"Foreign geography cue without {', '.join(geos)} alignment."
+                    score -= 35
+
+    # Employee size compatibility & enterprise-scale penalty when targeting SMBs (10-500)
+    if size_cfg.get("has_constraint") and (size_cfg.get("min_emp") is not None or size_cfg.get("max_emp") is not None):
+        counts = _extract_employee_counts(corpus_low)
+        min_e = size_cfg.get("min_emp")
+        max_e = size_cfg.get("max_emp")
+        if counts:
+            in_range = any(
+                (min_e is None or cnt >= min_e) and (max_e is None or cnt <= max_e)
+                for cnt in counts
+            )
+            if in_range:
+                score += 15
+            else:
+                score -= 40
+        elif max_e is not None and max_e <= 1000 and (
+            re.search(r"\b(?:[1-9],?\d{3}\+?)\s+(?:stores|outlets|employees|staff)\b", corpus_low)
+            or any(g_cue in corpus_low for g_cue in ("fortune 500", "fortune global", "multinational", "tech giant", "worldwide"))
+        ):
+            score -= 35
+
+    # Target buyer role evidence in Stage 1 snippets (e.g. Head of Supply Chain appointment)
+    buyer_roles_low = [str(r).strip().lower() for r in (profile.get("target_buyer_roles") or []) if str(r).strip()]
+    for br in buyer_roles_low:
+        br_tokens = [tok for tok in re.findall(r"[a-z0-9]{3,}", br) if tok not in {"and", "the", "for", "head", "chief", "officer"}]
+        if br in corpus_low or (br_tokens and len(br_tokens) >= 2 and all(t in corpus_low for t in br_tokens)):
+            score += 18
+            break
+
+    # Determine Stage 1 pre-filtering decision
+    if prob_hits == 0 and ind_hits == 0 and not op_ev["has_operating_evidence"]:
+        return False, int(score), "Zero verified industry, problem, or capability relevance in Stage 1 evidence."
+    if explicit_inds and ind_hits == 0 and not op_ev["has_operating_evidence"]:
+        return False, int(score), "Off-industry candidate with zero target industry or operating evidence match."
+    if op_ev["requires_operating_evidence"] and not op_ev["has_operating_evidence"] and prob_hits == 0:
+        return False, int(score), "Lacks verified physical store, warehouse, or distribution operating evidence."
+    if geo_mismatch_msg:
+        return False, int(score), geo_mismatch_msg
+    return True, int(score), ""
+
+
+def rank_candidates_by_product_relevance(
+    candidates: List[Dict[str, Any]],
+    product_profile: Optional[Dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Rank discovered company candidates deterministically by product relevance,
+    physical operations evidence, official website ownership, geography, and employee size
+    before investing Stage 2 budget in deep research.
+    """
+    profile = product_profile or {}
+    scored: List[Dict[str, Any]] = []
+    for cand in candidates or []:
+        c = dict(cand)
+        _, score, _ = evaluate_stage1_candidate_relevance(c, "", profile)
+        c["pre_relevance_score"] = int(score)
+        scored.append(c)
+
+    scored.sort(
+        key=lambda c: (
+            int(c.get("pre_relevance_score", 0)),
+            1 if (c.get("org_verified") or c.get("domain_verified")) else 0,
+            1 if c.get("has_official_domain") else 0,
+            len(c.get("supporting_evidence") or []),
+        ),
+        reverse=True,
+    )
+    return scored
+
+
+def _detect_foreign_or_parent_geo_mismatch(
+    raw_domain: str,
+    evidence_corpus: str,
+    geo_targets: List[str],
+    usable_sources: List[Dict[str, Any]],
+) -> Optional[str]:
+    """
+    Detect when evidence points to a foreign subsidiary domain or a global parent
+    without verified local operating details in the configured target geography.
+    """
+    dom = (raw_domain or "").lower()
+    src_urls_low = " ".join(str(s.get("url") or "").lower() for s in usable_sources)
+    for g in geo_targets:
+        g_low = g.strip().lower()
+        sig = _GEO_COUNTRY_SIGNATURES.get(g_low)
+        if not sig:
+            continue
+        pos_markers, foreign_markers = sig
+        has_local_domain = any(dom.endswith(m) or m in dom for m in pos_markers if m.startswith(".")) or g_low in dom
+        has_foreign_domain = any(
+            (m.startswith(".") and (dom.endswith(m) or any(f"{m}/" in str(s.get("url") or "").lower() or normalize_domain(str(s.get("url") or "")).endswith(m) for s in usable_sources)))
+            or (not m.startswith(".") and dom.endswith(m))
+            for m in foreign_markers
+        )
+        if has_foreign_domain and not has_local_domain:
+            return f"Domain '{raw_domain}' indicates a non-{g} foreign entity rather than the {g} operating unit."
+        hq_match = re.search(r"headquartered\s+in\s+([a-z][a-z\s]{2,25})", evidence_corpus)
+        hq_phrase = hq_match.group(1) if hq_match else ""
+        locale_cities = _COUNTRY_CITY_AND_LOCALE_MARKERS.get(g_low, ())
+        hq_is_local = bool(hq_phrase and (g_low in hq_phrase or any(cm in hq_phrase for cm in locale_cities)))
+        hq_outside = bool(hq_match and not hq_is_local)
+        has_global_parent_cue = any(p in evidence_corpus for p in ("global parent", "parent company", "worldwide across"))
+        if (
+            not has_local_domain
+            and (hq_outside or has_global_parent_cue)
+            and f"{g_low} operations" not in evidence_corpus
+            and f"stores in {g_low}" not in evidence_corpus
+            and f"warehouses in {g_low}" not in evidence_corpus
+            and f"{g_low} ltd" not in evidence_corpus
+            and f"{g_low} limited" not in evidence_corpus
+        ):
+            if not re.search(rf"\b(?:in|across)\s+{re.escape(g_low)}\b", evidence_corpus) and g_low not in src_urls_low:
+                return f"Evidence reflects a global parent without verified {g} operating entity details."
+    return None
+
+
+def _parse_company_size_constraints(size_text: str) -> Dict[str, Any]:
+    """Parse numeric employee ranges and SMB/mid-market/enterprise constraints from target_company_size."""
+    raw = (size_text or "").strip()
+    low = raw.lower()
+    min_emp: Optional[int] = None
+    max_emp: Optional[int] = None
+    range_m = re.search(r"(\d[\d,]*)\s*[-–—to]+\s*(\d[\d,]*)\s*(?:employees|staff|people)?", low)
+    if range_m:
+        try:
+            min_emp = int(range_m.group(1).replace(",", ""))
+            max_emp = int(range_m.group(2).replace(",", ""))
+        except ValueError:
+            min_emp, max_emp = None, None
+    elif "smb" in low or "small and medium" in low:
+        min_emp, max_emp = 10, 500
+    elif "mid-market" in low:
+        min_emp, max_emp = 50, 2000
+    elif "enterprise" in low and "smb" not in low:
+        min_emp, max_emp = 500, None
+    return {
+        "has_constraint": bool(raw),
+        "min_emp": min_emp,
+        "max_emp": max_emp,
+        "raw": raw,
+    }
+
+
+def _extract_employee_counts(corpus_low: str) -> List[int]:
+    """Extract explicitly evidenced employee/headcount numbers from web text."""
+    counts: List[int] = []
+    for m in re.finditer(
+        r"\b(?:over\s+|more\s+than\s+)?(\d{1,3}(?:,\d{3})+|\d{2,6})\s*\+?\s*(?:employees|staff|team members|workforce|associates|full-?time)\b",
+        corpus_low,
+    ):
+        try:
+            val = int(m.group(1).replace(",", ""))
+            if 2 <= val <= 5_000_000:
+                counts.append(val)
+        except ValueError:
+            continue
+    for km in re.finditer(
+        r"\b(\d{1,4}(?:\.\d+)?)\s*k\+?\s*(?:employees|staff|team members|workforce|associates)\b",
+        corpus_low,
+    ):
+        try:
+            val = int(float(km.group(1)) * 1000)
+            if 2 <= val <= 5_000_000:
+                counts.append(val)
+        except ValueError:
+            continue
+    return counts

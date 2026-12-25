@@ -16,6 +16,21 @@ _SECRET_PATTERN = re.compile(
 )
 
 SUPPORTED_PROVIDERS = ("auto", "nvidia", "freellmapi", "gemini", "ollama")
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+_DEPRECATED_GEMINI_MODELS = {
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-exp",
+    "models/gemini-2.0-flash",
+    "models/gemini-2.0-flash-exp",
+}
+
+
+def _normalize_gemini_model(model: Optional[str]) -> str:
+    """Normalize and migrate stale deprecated Gemini defaults to gemini-3.8-flash."""
+    clean = (model or "").strip()
+    if not clean or clean.lower() in _DEPRECATED_GEMINI_MODELS:
+        return DEFAULT_GEMINI_MODEL
+    return clean
 
 
 def _redact_secrets(text: Any) -> str:
@@ -60,6 +75,8 @@ class OllamaClient:
         model: Optional[str] = None,
         gemini_api_key: Optional[str] = None,
         nvidia_api_key: Optional[str] = None,
+        gemini_model: Optional[str] = None,
+        nvidia_model: Optional[str] = None,
         freellmapi_api_key: Optional[str] = None,
         freellmapi_base_url: Optional[str] = None,
         freellmapi_model: Optional[str] = None,
@@ -72,11 +89,15 @@ class OllamaClient:
         self.gemini_api_key = (
             gemini_api_key if gemini_api_key is not None else os.getenv("GEMINI_API_KEY", "")
         ).strip()
-        self.gemini_model = os.getenv("GEMINI_MODEL", "gemini-2.0-flash").strip()
+        self.gemini_model = _normalize_gemini_model(
+            gemini_model if gemini_model is not None else os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
+        )
         self.nvidia_api_key = (
             nvidia_api_key if nvidia_api_key is not None else os.getenv("NVIDIA_API_KEY", "")
         ).strip()
-        self.nvidia_model = os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b").strip()
+        self.nvidia_model = (
+            nvidia_model if nvidia_model is not None else os.getenv("NVIDIA_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b")
+        ).strip()
         self.freellmapi_api_key = (
             freellmapi_api_key if freellmapi_api_key is not None else os.getenv("FREELLMAPI_API_KEY", "")
         ).strip()
@@ -98,6 +119,8 @@ class OllamaClient:
         self._resolved_nvidia_model: Optional[str] = None
         self._ollama_cooldown_until: float = 0.0
         self._freellmapi_cooldown_until: float = 0.0
+        self._nvidia_cooldown_until: float = 0.0
+        self._gemini_cooldown_until: float = 0.0
         self.last_provider_used: Optional[str] = None
         self.last_model_used: Optional[str] = None
         self.last_fallback_reason: Optional[str] = None
@@ -202,6 +225,18 @@ class OllamaClient:
         self._freellmapi_cooldown_until = deadline
         self._freellmapi_cooldown_by_url[self.freellmapi_base_url] = deadline
 
+    def is_freellmapi_available(self) -> bool:
+        """Return True if FreeLLMAPI has an API key and is not currently in outage/connection cooldown."""
+        return bool(self.freellmapi_api_key and time.time() >= self._freellmapi_cooldown_deadline())
+
+    def is_nvidia_available(self) -> bool:
+        """Return True if NVIDIA NIM has an API key and is not in timeout/outage cooldown."""
+        return bool(self.nvidia_api_key and time.time() >= self._nvidia_cooldown_until)
+
+    def is_gemini_available(self) -> bool:
+        """Return True if Google Gemini has an API key and is not in error/timeout cooldown."""
+        return bool(self.gemini_api_key and time.time() >= self._gemini_cooldown_until)
+
     def is_connected(self) -> bool:
         """Check if configured LLM provider (NVIDIA NIM, Gemini, FreeLLMAPI, or local Ollama) is available."""
         effective_provider = self._effective_provider()
@@ -213,18 +248,20 @@ class OllamaClient:
                 return res.status_code == 200
             except Exception:
                 return False
-        if effective_provider == "freellmapi":
-            if self.freellmapi_api_key and time.time() >= self._freellmapi_cooldown_deadline():
-                return True
-        if self.nvidia_api_key or self.gemini_api_key:
+        if effective_provider == "freellmapi" and self.is_freellmapi_available():
             return True
-        if time.time() < self._cooldown_deadline():
-            return False
-        try:
-            res = self._request_get(f"{self.base_url}/api/tags", timeout=(2, 2.5))
-            return res.status_code == 200
-        except Exception:
-            return False
+        if self.is_nvidia_available() or self.is_gemini_available():
+            return True
+        if time.time() >= self._cooldown_deadline():
+            try:
+                res = self._request_get(f"{self.base_url}/api/tags", timeout=(2, 2.5))
+                if res.status_code == 200:
+                    return True
+            except Exception:
+                pass
+        if self.is_freellmapi_available():
+            return True
+        return False
 
     @classmethod
     def reset_cooldown(cls, base_url: Optional[str] = None) -> None:
@@ -268,7 +305,7 @@ class OllamaClient:
             self.nvidia_model = nvidia_model.strip()
             self._resolved_nvidia_model = None
         if gemini_model:
-            self.gemini_model = gemini_model.strip()
+            self.gemini_model = _normalize_gemini_model(gemini_model)
         if freellmapi_api_key is not None:
             self.freellmapi_api_key = freellmapi_api_key.strip()
         if freellmapi_base_url:
@@ -279,6 +316,8 @@ class OllamaClient:
             self.provider = self._normalize_provider(provider)
         self._ollama_cooldown_until = 0.0
         self._freellmapi_cooldown_until = 0.0
+        self._nvidia_cooldown_until = 0.0
+        self._gemini_cooldown_until = 0.0
         self._cooldown_by_url.pop(self.base_url, None)
         self._freellmapi_cooldown_by_url.pop(self.freellmapi_base_url, None)
         self.last_fallback_reason = None
@@ -368,9 +407,11 @@ class OllamaClient:
         prompt: str,
         system_prompt: Optional[str] = None,
         temperature: float = 0.3,
-        max_tokens: int = 2048
+        max_tokens: int = 2048,
+        timeout_override: Optional[float] = None,
     ) -> str:
         """Generate text using Google Gemini REST API (key passed via header, never query URL)."""
+        self.gemini_model = _normalize_gemini_model(self.gemini_model)
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self.gemini_model}:generateContent"
         headers = {
             "Content-Type": "application/json",
@@ -389,7 +430,17 @@ class OllamaClient:
                 "maxOutputTokens": max_tokens
             }
         }
-        res = requests.post(url, headers=headers, json=payload, timeout=(5, 40))
+        eff_to = min(40.0, max(1.0, float(timeout_override))) if timeout_override is not None else 40.0
+        conn_to = min(3.5, eff_to)
+        cooldown_s = float(self.cooldown_seconds if self.cooldown_seconds is not None else 60.0)
+        try:
+            res = self._request_post(url, headers=headers, json=payload, timeout=(conn_to, eff_to))
+        except requests.exceptions.Timeout as te:
+            self._gemini_cooldown_until = time.time() + cooldown_s
+            raise TimeoutError(f"Gemini API timed out after {eff_to:g}s.") from te
+        except requests.exceptions.ConnectionError as ce:
+            self._gemini_cooldown_until = time.time() + cooldown_s
+            raise ConnectionError("Could not connect to Gemini API.") from ce
         if res.status_code == 200:
             data = res.json()
             candidates = data.get("candidates", [])
@@ -397,6 +448,8 @@ class OllamaClient:
                 parts = candidates[0].get("content", {}).get("parts", [])
                 if parts:
                     return parts[0].get("text", "").strip()
+        if res.status_code in (401, 403, 404, 410, 429) or res.status_code >= 500:
+            self._gemini_cooldown_until = time.time() + cooldown_s
         raise RuntimeError(f"Gemini API returned HTTP {res.status_code}: {_redact_secrets(res.text[:300])}")
 
     def _resolve_active_nvidia_model(self, failed_model: str) -> Optional[str]:
@@ -492,25 +545,17 @@ class OllamaClient:
         temperature: float = 0.3,
         max_tokens: int = 2048,
         model_override: Optional[str] = None,
+        timeout_override: Optional[float] = None,
     ) -> str:
         """Generate text using NVIDIA NIM OpenAI-compatible API."""
         url = "https://integrate.api.nvidia.com/v1/chat/completions"
         model_to_use = (model_override or self._resolved_nvidia_model or self.nvidia_model).strip()
         extra = {"chat_template_kwargs": {"enable_thinking": False}} if temperature <= 0.25 else None
-        text, actual_model, status_code, err_text = self._post_openai_chat_completions(
-            url=url,
-            api_key=self.nvidia_api_key,
-            model=model_to_use,
-            prompt=prompt,
-            system_prompt=system_prompt,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            timeout=(5, 25),
-            provider_label="NVIDIA NIM API",
-            extra_payload=extra,
-        )
-        if status_code in (400, 422) and extra:
-            # Retry once without chat_template_kwargs if the target model does not support that parameter
+        eff_to = min(5.0, max(1.0, float(timeout_override))) if timeout_override is not None else 5.0
+        conn_to = min(3.5, eff_to)
+        cooldown_s = float(self.cooldown_seconds if self.cooldown_seconds is not None else 60.0)
+        call_start = time.monotonic()
+        try:
             text, actual_model, status_code, err_text = self._post_openai_chat_completions(
                 url=url,
                 api_key=self.nvidia_api_key,
@@ -519,31 +564,56 @@ class OllamaClient:
                 system_prompt=system_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                timeout=(5, 25),
+                timeout=(conn_to, eff_to),
                 provider_label="NVIDIA NIM API",
+                extra_payload=extra,
             )
-        if status_code in (404, 410) and not model_override:
-            alt_model = self._resolve_active_nvidia_model(model_to_use)
-            if alt_model:
-                logger.info("NVIDIA NIM model '%s' returned HTTP %s; switching to active model '%s'.", model_to_use, status_code, alt_model)
-                self._resolved_nvidia_model = alt_model
+            if status_code in (400, 422) and extra and (timeout_override is None or (time.monotonic() - call_start) + 1.5 < eff_to):
+                # Retry once without chat_template_kwargs if the target model does not support that parameter
+                rem_to = max(1.0, eff_to - (time.monotonic() - call_start)) if timeout_override is not None else eff_to
                 text, actual_model, status_code, err_text = self._post_openai_chat_completions(
                     url=url,
                     api_key=self.nvidia_api_key,
-                    model=alt_model,
+                    model=model_to_use,
                     prompt=prompt,
                     system_prompt=system_prompt,
                     temperature=temperature,
                     max_tokens=max_tokens,
-                    timeout=(5, 25),
+                    timeout=(min(3.5, rem_to), rem_to),
                     provider_label="NVIDIA NIM API",
-                    extra_payload=extra,
                 )
+            if status_code in (404, 410) and not model_override and (timeout_override is None or (time.monotonic() - call_start) + 3.0 < eff_to):
+                alt_model = self._resolve_active_nvidia_model(model_to_use)
+                if alt_model:
+                    logger.info("NVIDIA NIM model '%s' returned HTTP %s; switching to active model '%s'.", model_to_use, status_code, alt_model)
+                    self._resolved_nvidia_model = alt_model
+                    rem_to = max(1.0, eff_to - (time.monotonic() - call_start)) if timeout_override is not None else eff_to
+                    text, actual_model, status_code, err_text = self._post_openai_chat_completions(
+                        url=url,
+                        api_key=self.nvidia_api_key,
+                        model=alt_model,
+                        prompt=prompt,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        timeout=(min(3.5, rem_to), rem_to),
+                        provider_label="NVIDIA NIM API",
+                        extra_payload=extra,
+                    )
+        except requests.exceptions.Timeout as te:
+            self._nvidia_cooldown_until = time.time() + cooldown_s
+            raise TimeoutError(f"NVIDIA NIM API timed out after {eff_to:g}s.") from te
+        except requests.exceptions.ConnectionError as ce:
+            self._nvidia_cooldown_until = time.time() + cooldown_s
+            raise ConnectionError("Could not connect to NVIDIA NIM API.") from ce
         if status_code == 200 and text is not None:
             self.last_model_used = actual_model
             return text
         if status_code in (401, 403):
+            self._nvidia_cooldown_until = time.time() + cooldown_s
             raise PermissionError(f"NVIDIA NIM API authentication failed (HTTP {status_code}): {err_text}")
+        if status_code in (404, 410, 429) or (status_code and status_code >= 500):
+            self._nvidia_cooldown_until = time.time() + cooldown_s
         raise RuntimeError(f"NVIDIA NIM API returned HTTP {status_code}: {err_text}")
 
     def _generate_freellmapi(
@@ -553,6 +623,7 @@ class OllamaClient:
         temperature: float = 0.3,
         max_tokens: int = 2048,
         model_override: Optional[str] = None,
+        timeout_override: Optional[float] = None,
     ) -> str:
         """Generate text using FreeLLMAPI OpenAI-compatible Chat Completions endpoint."""
         if not self.freellmapi_api_key:
@@ -562,11 +633,13 @@ class OllamaClient:
 
         url = f"{self.freellmapi_base_url}/chat/completions"
         model_to_use = (model_override or self.freellmapi_model).strip()
-        timeout_s = float(
+        base_timeout_s = float(
             self.request_timeout
             if self.request_timeout is not None
             else getattr(config, "freellmapi_timeout", 45.0)
         )
+        timeout_s = min(base_timeout_s, max(1.0, float(timeout_override))) if timeout_override is not None else base_timeout_s
+        connect_timeout_s = min(1.5 if _is_loopback_url(url) else 4.0, timeout_s)
         cooldown_s = float(
             self.cooldown_seconds
             if self.cooldown_seconds is not None
@@ -581,14 +654,14 @@ class OllamaClient:
                 system_prompt=system_prompt,
                 temperature=temperature,
                 max_tokens=max_tokens,
-                timeout=(min(5.0, timeout_s), timeout_s),
+                timeout=(connect_timeout_s, timeout_s),
                 provider_label="FreeLLMAPI",
             )
         except requests.exceptions.Timeout as te:
-            self._set_freellmapi_cooldown(min(cooldown_s, 60.0))
+            self._set_freellmapi_cooldown(cooldown_s)
             raise TimeoutError(f"FreeLLMAPI timed out after {timeout_s:g}s.") from te
         except requests.exceptions.ConnectionError as ce:
-            self._set_freellmapi_cooldown(min(cooldown_s, 30.0))
+            self._set_freellmapi_cooldown(cooldown_s)
             raise ConnectionError(
                 f"Could not connect to FreeLLMAPI at {self.freellmapi_base_url}."
             ) from ce
@@ -615,6 +688,7 @@ class OllamaClient:
         temperature: float = 0.3,
         max_tokens: Optional[int] = None,
         model_override: Optional[str] = None,
+        timeout_override: Optional[float] = None,
     ) -> str:
         """Generate text using local Ollama /api/generate endpoint."""
         if time.time() < self._cooldown_deadline():
@@ -639,7 +713,8 @@ class OllamaClient:
         if system_prompt:
             payload["system"] = system_prompt
 
-        timeout_s = float(self.request_timeout if self.request_timeout is not None else getattr(config, "ollama_request_timeout", 18.0))
+        base_timeout_s = float(self.request_timeout if self.request_timeout is not None else getattr(config, "ollama_request_timeout", 18.0))
+        timeout_s = min(base_timeout_s, max(1.0, float(timeout_override))) if timeout_override is not None else base_timeout_s
         cooldown_s = float(self.cooldown_seconds if self.cooldown_seconds is not None else getattr(config, "ollama_cooldown_seconds", 120))
         try:
             response = self._request_post(endpoint, json=payload, timeout=(min(3.5, timeout_s), timeout_s))
@@ -667,48 +742,62 @@ class OllamaClient:
             ) from ce
 
     def _build_provider_order(self, effective_provider: str) -> List[str]:
-        """Build ordered non-repeating provider list respecting default priority and explicit selection."""
+        """Build ordered non-repeating provider list respecting cooldowns, priority, and selection."""
         if getattr(self, "api_provider", None) == "ollama":
             return ["ollama"]
+        nv_ready = self.is_nvidia_available()
+        gm_ready = self.is_gemini_available()
+        ol_ready = time.time() >= self._cooldown_deadline()
+        fl_in_cooldown = time.time() < self._freellmapi_cooldown_deadline()
+        fl_ready = bool(self.freellmapi_api_key and not fl_in_cooldown)
+        has_other_providers = bool(nv_ready or gm_ready or ol_ready)
         candidates: List[str] = []
         if effective_provider == "freellmapi":
-            candidates.append("freellmapi")
-            if self.nvidia_api_key:
+            if not fl_in_cooldown or not has_other_providers:
+                candidates.append("freellmapi")
+            if nv_ready:
                 candidates.append("nvidia")
-            if self.gemini_api_key:
+            if gm_ready:
                 candidates.append("gemini")
-            candidates.append("ollama")
+            if ol_ready:
+                candidates.append("ollama")
         elif effective_provider == "nvidia":
-            candidates.append("nvidia")
-            if self.freellmapi_api_key:
+            if nv_ready or not (gm_ready or ol_ready or fl_ready):
+                candidates.append("nvidia")
+            if fl_ready:
                 candidates.append("freellmapi")
-            if self.gemini_api_key:
+            if gm_ready:
                 candidates.append("gemini")
-            candidates.append("ollama")
+            if ol_ready:
+                candidates.append("ollama")
         elif effective_provider == "gemini":
-            candidates.append("gemini")
-            if self.nvidia_api_key:
+            if gm_ready or not (nv_ready or ol_ready or fl_ready):
+                candidates.append("gemini")
+            if nv_ready:
                 candidates.append("nvidia")
-            if self.freellmapi_api_key:
+            if fl_ready:
                 candidates.append("freellmapi")
-            candidates.append("ollama")
+            if ol_ready:
+                candidates.append("ollama")
         elif effective_provider == "ollama":
-            candidates.append("ollama")
-            if self.freellmapi_api_key:
+            if ol_ready or not (nv_ready or gm_ready or fl_ready):
+                candidates.append("ollama")
+            if fl_ready:
                 candidates.append("freellmapi")
-            if self.nvidia_api_key:
+            if nv_ready:
                 candidates.append("nvidia")
-            if self.gemini_api_key:
+            if gm_ready:
                 candidates.append("gemini")
         else:
-            # Default 'auto' preserves existing order first: NVIDIA NIM -> Gemini -> Local Ollama,
-            # with FreeLLMAPI as optional fallback if configured.
-            if self.nvidia_api_key:
+            # Default 'auto' preserves order NVIDIA NIM -> Gemini -> Local Ollama -> FreeLLMAPI,
+            # skipping any provider already known to be in outage/timeout cooldown.
+            if nv_ready:
                 candidates.append("nvidia")
-            if self.gemini_api_key:
+            if gm_ready:
                 candidates.append("gemini")
-            candidates.append("ollama")
-            if self.freellmapi_api_key:
+            if ol_ready:
+                candidates.append("ollama")
+            if fl_ready:
                 candidates.append("freellmapi")
         return candidates
 
@@ -720,8 +809,9 @@ class OllamaClient:
         max_tokens: Optional[int] = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> str:
-        """Query LLM using configurable provider selection and graceful single-pass fallback."""
+        """Query LLM using configurable provider selection and graceful budget-clamped fallback."""
         self.last_fallback_reason = None
         self.last_model_used = None
         self.used_fallback = False
@@ -736,11 +826,24 @@ class OllamaClient:
         }
         prior_failures: List[str] = []
         last_exc: Optional[Exception] = None
+        call_deadline = (time.monotonic() + max(1.0, float(timeout_seconds))) if timeout_seconds is not None else None
 
         for idx, prov_key in enumerate(order):
             label = labels[prov_key]
             # Honor optional caller model override ONLY on the requested/primary provider attempt
             call_model = model if idx == 0 else None
+            per_prov_to: Optional[float] = None
+            if call_deadline is not None:
+                rem = call_deadline - time.monotonic()
+                if rem < 1.0:
+                    if not prior_failures:
+                        raise TimeoutError("Skipped LLM call: remaining discovery budget too low.")
+                    break
+                remaining_provs = max(1, len(order) - idx)
+                if remaining_provs > 1:
+                    per_prov_to = min(rem, max(1.5, min(5.0, rem / min(2.0, float(remaining_provs)))))
+                else:
+                    per_prov_to = rem
             try:
                 if prov_key == "nvidia":
                     out = self._generate_nvidia(
@@ -749,6 +852,7 @@ class OllamaClient:
                         temperature=temperature,
                         max_tokens=max_tokens or 2048,
                         model_override=call_model,
+                        timeout_override=per_prov_to,
                     )
                 elif prov_key == "freellmapi":
                     out = self._generate_freellmapi(
@@ -757,6 +861,7 @@ class OllamaClient:
                         temperature=temperature,
                         max_tokens=max_tokens or 2048,
                         model_override=call_model,
+                        timeout_override=per_prov_to,
                     )
                 elif prov_key == "gemini":
                     out = self._generate_gemini(
@@ -764,6 +869,7 @@ class OllamaClient:
                         system_prompt=system_prompt,
                         temperature=temperature,
                         max_tokens=max_tokens or 2048,
+                        timeout_override=per_prov_to,
                     )
                     self.last_model_used = self.gemini_model
                 else:
@@ -773,6 +879,7 @@ class OllamaClient:
                         temperature=temperature,
                         max_tokens=max_tokens,
                         model_override=call_model,
+                        timeout_override=per_prov_to,
                     )
 
                 self.last_provider_used = label
@@ -785,13 +892,16 @@ class OllamaClient:
                 safe_err = _redact_secrets(e)
                 reason = f"{label} fallback: {safe_err}"
                 prior_failures.append(reason)
-                self.last_fallback_reason = reason
+                # Preserve earlier primary failure details instead of overwriting with trailing fallback outage
+                self.last_fallback_reason = (
+                    " | ".join(prior_failures[:3]) if len(prior_failures) > 1 else reason
+                )
                 if idx < len(order) - 1:
                     logger.warning("%s call failed, falling back to next provider: %s", label, safe_err)
 
         if last_exc is not None:
             raise last_exc
-        raise RuntimeError("No LLM providers are configured or reachable.")
+        raise TimeoutError("All configured LLM providers are currently in cooldown or unavailable.")
 
     def generate_json(
         self,
@@ -801,6 +911,7 @@ class OllamaClient:
         max_tokens: Optional[int] = None,
         provider: Optional[str] = None,
         model: Optional[str] = None,
+        timeout_seconds: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Request JSON output from the model and robustly parse it.
@@ -822,6 +933,8 @@ class OllamaClient:
                 gen_kwargs["provider"] = provider
             if model is not None:
                 gen_kwargs["model"] = model
+            if timeout_seconds is not None:
+                gen_kwargs["timeout_seconds"] = timeout_seconds
             raw_response = self.generate(prompt, **gen_kwargs)
             return self._clean_and_parse_json(raw_response)
         except Exception as e:
